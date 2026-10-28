@@ -138,13 +138,7 @@ inline void put(Hasher& h, const char* n, const Vtx& s) {
 }
 
 // Standard containers (FASE 1.4b rules, OracleCoverage.h): a size, then the elements by index; ordered containers by
-// key; unordered ones SORTED first (their iteration order is not state, T4 C09). Strings: size, then the bytes.
-inline void put(Hasher& h, const char* n, const std::string& s) {
-    Hasher::Scope sc(h, n);
-    put(h, "size", (uint64_t) s.size());
-    h.bytes(s.data(), s.size());
-}
-
+// key; unordered ones SORTED first (their iteration order is not state, T4 C09). Strings: OracleHash.h (std-only, FASE 1.6).
 template <typename T> void put(Hasher& h, const char* n, const std::vector<T>& v) {
     Hasher::Scope sc(h, n);
     put(h, "size", (uint64_t) v.size());

@@ -23,6 +23,26 @@ bool ParseUnsigned(const char* s, int base, unsigned long max, unsigned long& ou
     return true;
 }
 
+// FASE 1.6 D5: canonical decimal only — digits, no sign, no space, no leading zero (0 itself excepted), <= max. Unlike
+// ParseUnsigned's base 0, `0x11` and `017` are refused rather than read as 17 and 15.
+bool ParseDecimal(const char* s, unsigned long max, unsigned long& out) {
+    if (s == nullptr || *s == '\0' || (s[0] == '0' && s[1] != '\0')) {
+        return false;
+    }
+    unsigned long long v = 0;
+    for (const char* p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9' || p - s >= 10) {
+            return false;
+        }
+        v = v * 10 + (unsigned long long) (*p - '0');
+    }
+    if (v > max) {
+        return false;
+    }
+    out = (unsigned long) v;
+    return true;
+}
+
 int Usage(const std::string& message) {
     std::fprintf(stderr, "oracle: %s\n", message.c_str());
     return 2;
@@ -71,8 +91,8 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
         } else if (a == "--oracle-exit-at-end") {
             cfg.exitAtEnd = true;
         } else if (a == "--oracle-dump-at") {
-            if (!need() || !ParseUnsigned(value, 0, 0x7FFFFFFF, n)) {
-                return Usage(a + " needs a non-negative iteration");
+            if (!need() || !ParseDecimal(value, 0x7FFFFFFF, n)) {
+                return Usage(a + " needs a decimal iteration in 0..2147483647");
             }
             cfg.dumpAtIteration = (int32_t) n;
         } else if (a == "--oracle-probe-tick-at") {
@@ -92,7 +112,7 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
                 return Usage(a + " needs a value");
             }
             infoPath = value;
-        } else if (a == "--oracle-verify") { // no window; stub until FASE 1.6
+        } else if (a == "--oracle-verify") { // no window (FASE 1.6, OracleVerify.cpp)
             const char* x = nullptr;
             if (!need()) {
                 return Usage(a + " needs two files");
@@ -109,14 +129,19 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
     }
     const int noWindowModes = (infoPath != nullptr ? 1 : 0) + (verifyA != nullptr ? 1 : 0);
     const bool anyProbe = cfg.probeTickAt >= 0 || cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeSelftest;
-    if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe))) {
-        return Usage("--oracle-info / --oracle-verify run alone (no window, no --oracle-record / --oracle-replay, no probe)");
+    const bool dumpAt = cfg.dumpAtIteration >= 0;
+    if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt))) {
+        return Usage("--oracle-info / --oracle-verify run alone (no window, no --oracle-record / --oracle-replay, no probe, "
+                     "no --oracle-dump-at)");
     }
     if (infoPath != nullptr) {
         return Oracle_PrintInfo(infoPath);
     }
     if (verifyA != nullptr) {
         return Oracle_Verify(verifyA, verifyB);
+    }
+    if (dumpAt && cfg.mode == OracleMode::Off) {
+        return Usage("--oracle-dump-at needs --oracle-record or --oracle-replay (it dumps a running session)");
     }
     if (cfg.probeTickAt >= 0 && cfg.mode != OracleMode::Replay) {
         return Usage("--oracle-probe-tick-at is refused unless --oracle-replay (never in a recording)");

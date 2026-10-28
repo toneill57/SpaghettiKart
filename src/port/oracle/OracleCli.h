@@ -10,5 +10,5 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg); // the same,
 // --oracle-info: key=value lines on stdout (headerBytes=, pads=, events=, cleanEnd=, every header field). 0 ok, 2 error.
 int Oracle_PrintInfo(const char* path);
 
-// --oracle-verify: stub returning 2 until FASE 1.6 (OracleVerify.cpp).
+// --oracle-verify A B (FASE 1.6, OracleVerify.cpp): the report on stdout; 0 identical, 1 diverge, 2 invalid.
 extern "C" int Oracle_Verify(const char* pathA, const char* pathB);

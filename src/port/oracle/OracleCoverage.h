@@ -10,7 +10,7 @@
 //               element by element), POD structs with an ORACLE_*_FIELDS list in OracleStatePut.h
 //   size_t      put(h, "name", (uint64_t) m) — width differs on 32-bit targets
 //   vector      size, then the elements by index under a Scope
-//   string      size, then the bytes (h.bytes)
+//   string      size, then each byte as a named u8 (OracleHash.h; same bytes as 1.4b's raw write, now visible to a sink)
 //   optional    has_value, then the value
 //   map-sorted  size, then (key, value) in SORTED key order — never an unordered container's iteration order
 //   player-ptr  the index p - gPlayers in [0, 8), -1 for null; anything else is Oracle_Abort (never an address)

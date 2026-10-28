@@ -210,6 +210,18 @@ template <typename T> void put(Hasher& h, const char* n, const T& v) {
     }
 }
 
+// Strings (FASE 1.4b rule `string`): the size, then each byte as a named u8 under its index — "name.size", "name[0]", …
+// The byte stream is exactly size + raw bytes, so the hash is the one 1.4b defined; FASE 1.6 made the bytes named so that a
+// sink (--oracle-dump-at) sees the content and not only `.size` (FINDING 1.6.0-A). Here, not in OracleStatePut.h: std-only.
+inline void put(Hasher& h, const char* n, const std::string& s) {
+    Hasher::Scope sc(h, n);
+    h.WriteU64("size", (uint64_t) s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        Hasher::Scope e(h, i);
+        h.WriteU8("", (uint8_t) s[i]);
+    }
+}
+
 // Arrays, including nested ones (Mat3 = f32[3][3]): "name[i][j]".
 template <typename T, size_t N> void put(Hasher& h, const char* n, const T (&a)[N]) {
     Hasher::Scope s(h, n);

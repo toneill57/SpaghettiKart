@@ -9,6 +9,7 @@
 #include "OracleReplay.h"
 #include "OracleHashLog.h"
 #include "OracleStateHash.h"
+#include "OracleDump.h"
 
 #include <chrono>
 #include <cstdio>
@@ -40,7 +41,9 @@ oracle::Writer sWriter;
 uint32_t sIteration = 0;  // read_controllers() calls since launch while the oracle is active (0 = the startup read, main.c:1154)
 bool sOpened = false;
 oracle::Header sHeader{}; // the run's identity: FASE 1.4 prints it in the hash log; FASE 1.5 sets it from the recording
+oracle::Header sWriterHeader{}; // FASE 1.6 S2: the binary writing the hash log (record: sHeader; replay: the live identity)
 oracle::HashLogWriter sHashLog; // FASE 1.4: one line per PADS record, in record AND replay
+oracle::DumpFile sDump;         // FASE 1.6 --oracle-dump-at: opened with the hash log, written at one iteration
 
 // FASE 1.5 replay. sRecording is written once (EnsureLoaded), then read-only.
 oracle::Recording sRecording;
@@ -75,12 +78,25 @@ void OpenHashLog() {
         Oracle_Abort("hash log: the run's header is not set (record: EnsureOpened; replay: FASE 1.5 sets it from the "
                      "recording)");
     }
+    if (sWriterHeader.magic[0] == 0) {
+        Oracle_Abort("hash log: the writer's identity is not set (record: EnsureOpened; replay: EnsureLoaded)");
+    }
     const std::string& path = Oracle_Config().hashLogPath;
-    if (!sHashLog.open(path, sHeader)) {
+    if (!sHashLog.open(path, sHeader, sWriterHeader)) {
         SPDLOG_CRITICAL("oracle: {}", sHashLog.lastError);
         Oracle_Abort(FormatReason("hash log open failed", sHashLog.lastError));
     }
     SPDLOG_WARN("oracle: hash log {}", path);
+    // FASE 1.6: the dump opens WITH the log, so an unwritable directory stops the run at iteration 0, not after it.
+    const int32_t dumpAt = Oracle_Config().dumpAtIteration;
+    if (dumpAt >= 0) {
+        const std::string dumpPath = oracle::DumpPathFor(path, (uint32_t) dumpAt);
+        if (!sDump.open(dumpPath)) {
+            SPDLOG_CRITICAL("oracle: {}", sDump.lastError);
+            Oracle_Abort(FormatReason("dump open failed", sDump.lastError));
+        }
+        SPDLOG_WARN("oracle: dump-at {} -> {}", dumpAt, dumpPath);
+    }
 }
 
 // The live identity and where it was read from (a zero hash must be explainable). Record: the recording's header; replay:
@@ -102,6 +118,7 @@ void EnsureOpened() {
     }
     oracle::IdentityProbe probe;
     sHeader = oracle::MakeHeader(gTickLogic, cfg.seed, &probe); // STORED, not a temporary
+    sWriterHeader = sHeader;                                    // the recorder writes its own hash log
     if (!sWriter.open(cfg.recordPath, sHeader)) {
         SPDLOG_CRITICAL("oracle: {}", sWriter.lastError);
         Oracle_Abort("record open failed");
@@ -165,6 +182,7 @@ void EnsureLoaded() {
         SPDLOG_WARN("oracle: archive hash is 0 in the recording — asset identity NOT checked");
     }
     sHeader = sRecording.header; // the hash log's metadata = the RECORDING's identity ⇒ record and replay logs cmp equal
+    sWriterHeader = live;        // FASE 1.6 S2: …and the writer line names THIS binary (same binary ⇒ still cmp equal)
     if (!sRecording.cleanEnd) {
         SPDLOG_WARN("oracle: recording has no END record (truncated) — replaying {} complete PADS records",
                     sRecording.pads.size());
@@ -273,6 +291,15 @@ bool Oracle_Shutdown() {
         return sOk;
     }
     sDone = true;
+    if (sDump.isOpen()) { // FASE 1.6: N was never reached — say so in the file and on stderr; the exit code is unchanged
+        const int32_t at = Oracle_Config().dumpAtIteration;
+        const int64_t last = (int64_t) sHashLog.lines() - 1;
+        if (!sDump.notReached(last)) {
+            SPDLOG_CRITICAL("oracle: {}", sDump.lastError);
+        }
+        SPDLOG_WARN("oracle: dump-at={} not reached (last={})", at, last);
+        std::fprintf(stderr, "oracle: WARN dump-at=%d not reached (last=%lld)\n", (int) at, (long long) last);
+    }
     if (sWriter.isOpen() && !sWriter.close()) {
         SPDLOG_CRITICAL("oracle: closing the recording failed: {}", sWriter.lastError);
         sOk = false;
@@ -389,8 +416,12 @@ extern "C" void Oracle_OnIterationEnd(void) {
     if (!sHashLog.isOpen()) {
         OpenHashLog();
     }
+    // FASE 1.6 --oracle-dump-at: the SAME walk that hashes line `it` also hands every field to the dump — no second
+    // enumeration, and the hash does not depend on the sink.
+    const bool dumpNow = sDump.isOpen() && Oracle_Config().dumpAtIteration == (int32_t) it;
+    const char* mode = Oracle_Config().mode == OracleMode::Record ? "record" : "replay";
     const auto t0 = std::chrono::steady_clock::now();
-    const oracle::GroupHashes g = oracle::HashState(nullptr);
+    const oracle::GroupHashes g = oracle::HashState(dumpNow ? sDump.begin(it, mode) : nullptr);
     const auto elapsed = std::chrono::steady_clock::now() - t0;
     const uint64_t us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
     // The writer refuses a misaligned iteration (a read_controllers() call with no iteration end, or the reverse): a loud
@@ -398,8 +429,16 @@ extern "C" void Oracle_OnIterationEnd(void) {
     if (!sHashLog.write(it, g)) {
         Oracle_Abort(FormatReason("hash log", sHashLog.lastError));
     }
-    sHashMicrosTotal += us;
-    sHashMicrosMax = us > sHashMicrosMax ? us : sHashMicrosMax;
+    if (dumpNow) {
+        // `#hashline` = the bytes just written to the log: a dump is provably the one of this run's line `it`.
+        if (!sDump.finish(sHashLog.lastLine())) {
+            Oracle_Abort(FormatReason("dump", sDump.lastError));
+        }
+        SPDLOG_WARN("oracle: dump-at {} written", it);
+    } else { // the dump iteration's time is file I/O, not hash cost (1.8 and Fase 2 read us_max as the frame budget)
+        sHashMicrosTotal += us;
+        sHashMicrosMax = us > sHashMicrosMax ? us : sHashMicrosMax;
+    }
     if (it == 0) {
         LogHashCost(it, us);
     }
