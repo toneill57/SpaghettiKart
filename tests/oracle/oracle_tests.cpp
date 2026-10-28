@@ -3794,8 +3794,14 @@ static void test_verify_reader() {
         CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=expected-group rng"));
         r = VerifyText(base, Replace1(base, "\n1 rng=", " extra=0000000000000000\n1 rng="));
         CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=extra-token"));
+        // Single spaces only — named as such (mutant M16: without the rule, other checks still refuse the line, under a
+        // reason that hides the cause).
         r = VerifyText(base, Replace1(base, "rng=0000000000001000 ", "rng=0000000000001000  "));
-        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason="));                       // single spaces only
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=bad-spacing\n"));
+        r = VerifyText(base, Replace1(base, "\n0 rng=", "\n 0 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=bad-spacing\n"));
+        r = VerifyText(base, Replace1(base, "\n1 rng=", " \n1 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=bad-spacing\n"));
     }
     // Iterations: from 0, +1 per line, decimal digits only.
     {
