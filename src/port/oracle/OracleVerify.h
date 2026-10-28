@@ -1,6 +1,6 @@
 #pragma once
 // --oracle-verify A B (FASE 1.6): reads two `.mk64hash` v1 logs (OracleHashLog.h) and reports the FIRST divergent iteration.
-// Std-only: compiled into the game and into oracle_tests. No libultraship / spdlog: it runs before GameEngine::Create().
+// Std-only: compiled into the game and into oracle_tests. No engine or logger header: it runs before GameEngine::Create().
 //
 // Output (one report per run, then the exit code; precedence 2 > 1 > 0):
 //   IDENTICAL iters=N                                             0

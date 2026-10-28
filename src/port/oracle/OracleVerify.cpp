@@ -16,7 +16,7 @@
 namespace {
 
 // Decimal digits only — no sign, space or prefix — and <= UINT32_MAX. Every character is checked: never a prefix parse that
-// ignores its end pointer (libultraship's StringHelper::StrToL).
+// ignores its end pointer (the engine library's StringHelper::StrToL).
 bool ParseU32(const std::string& t, uint32_t& v) {
     if (t.empty() || t.size() > 10) {
         return false;
