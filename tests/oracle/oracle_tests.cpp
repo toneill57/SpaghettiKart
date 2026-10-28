@@ -1,6 +1,7 @@
 // tests/oracle/oracle_tests.cpp — checks that survive NDEBUG (the Release tree defines it). `assert` is FORBIDDEN in tests/oracle.
 #include <algorithm>
 #include <cctype>
+#include <clocale>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <map>
 #include <string>
 #include <set>
+#include <sstream>
 #include <vector>
 #include "port/oracle/OracleGuards.h" // later sub-phases add their std-only headers here, always as "port/oracle/…"
 #include "port/oracle/OracleHash.h"
@@ -23,6 +25,8 @@
 #include "port/oracle/OracleArchiveHash.h"
 #include "port/oracle/OracleCoverage.h"
 #include "port/oracle/OracleCGlobals.h"
+#include "port/oracle/OracleVerify.h"
+#include "port/oracle/OracleDump.h"
 
 #include <cstddef> // offsetof (--print-offsets)
 
@@ -64,6 +68,12 @@ static void test_pool_gates();             // 1.4c: every pool-content owner has
 static void test_cpp_global_rows();        // 1.4c.1 e: no stale C++ global row; every hashed one is hashed
 static void test_cglobal_walk();           // 1.4c.3: every kCGlobalsHashed row is hashed by name in the walk
 static int print_cglobals();               // 1.4c.2: --print-cglobals, the source-text definition list (vs. the IR)
+static void test_hasher_string_sink();     // 1.6.0-A: a string's bytes reach the sink; the hash is unchanged
+static void test_verify_reader();          // 1.6.1: the .mk64hash v1 reader and comparator, case by case
+static void test_verify_fixtures();        // 1.6.1: the committed fixtures through VerifyFiles
+static void test_verify_cli();             // 1.6.3 / 1.6.4: --oracle-verify usage, --oracle-dump-at parsing (D5)
+static void test_dump_format();            // 1.6.4: FormatDumpValue, locale-proof
+static void test_dump_file();              // 1.6.4: DumpSink on a walk, the dump file's header / trailer / path
 
 int main(int argc, char** argv) {
     // Packed offsets measured by the compiler that writes the files (FASE 1.5 Validation Commands): a byte patch of a
@@ -110,6 +120,12 @@ int main(int argc, char** argv) {
     test_pool_gates();
     test_cpp_global_rows();
     test_cglobal_walk();
+    test_hasher_string_sink();
+    test_verify_reader();
+    test_verify_fixtures();
+    test_verify_cli();
+    test_dump_format();
+    test_dump_file();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -496,12 +512,18 @@ static void test_cli_parse() {
     CHECK(Parse({ "--oracle-record", "x", "--oracle-seed", "12abc" }, cfg) == 2);
     CHECK(Parse({ "--oracle-record", "x", "--oracle-dump-at", "40" }, cfg) == -1 && cfg.dumpAtIteration == 40);
     CHECK(Parse({ "--oracle-record", "x", "--oracle-dump-at", "abc" }, cfg) == 2);
+    // The rest of --oracle-dump-at (decimal only, FASE 1.6 D5) is test_verify_cli.
     CHECK(Parse({ "--oracle-replay", "r", "--oracle-exit-at-end" }, cfg) == -1 && cfg.exitAtEnd);
 
-    CHECK(Parse({ "--oracle-verify", "a", "b" }, cfg) == 2); // stub until FASE 1.6
-    // Usage error (one file). NOTE for FASE 1.6: while Oracle_Verify is a stub returning 2 this check cannot tell the usage
-    // error from the stub; once the real verifier exists, `--oracle-verify a` must still be 2 and a valid pair must not be.
+    // FASE 1.6: the real verifier. Two missing files: cannot-open (2); one file: the usage error (2); a valid pair: not 2.
+    CHECK(Parse({ "--oracle-verify", "/nonexistent-a.mk64hash", "/nonexistent-b.mk64hash" }, cfg) == 2);
     CHECK(Parse({ "--oracle-verify", "a" }, cfg) == 2);
+    {
+        const std::string fx = ORACLE_FIXTURES_DIR;
+        CHECK(Parse({ "--oracle-verify", fx + "/verify-identical-a.mk64hash", fx + "/verify-identical-b.mk64hash" }, cfg) == 0);
+        CHECK(Parse({ "--oracle-verify", fx + "/verify-diverge-17-players-a.mk64hash",
+                      fx + "/verify-diverge-17-players-b.mk64hash" }, cfg) == 1);
+    }
     CHECK(Parse({ "--oracle-info", (std::filesystem::temp_directory_path() / "mk64-no-such-dir" / "x").string() }, cfg) == 2);
     const auto rec = TempPath("cli-info.mk64rec");
     CHECK(WriteSample(rec, 4, true, true));
@@ -692,12 +714,15 @@ oracle::GroupHashes SampleGroups() {
     return g;
 }
 
+// FASE 1.6 D1: line 4 names the binary that WROTE the log (record: the recording's own identity, so this equals line 2).
 const char* kMetaExpected =
     "MK64HASH 1\n"
     "# build=base-5073d2e-17-g04dd07156 platform=macos-arm64 buildType=Release compiler=clang_17.0.0_(clang-1700.6.4.2) "
     "binaryHash=0x3333333333333333\n"
     "# tickLogic=2 seed=0x1234 fpWord=0x0000020000000000 configHash=0x4444444444444444 modListHash=0x5555555555555555 "
     "gameArchiveHash=0x1111111111111111 portArchiveHash=0x2222222222222222\n"
+    "# writerBuild=base-5073d2e-17-g04dd07156 writerPlatform=macos-arm64 writerBuildType=Release "
+    "writerCompiler=clang_17.0.0_(clang-1700.6.4.2) writerBinaryHash=0x3333333333333333\n"
     "# groups=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,cglobals,all\n";
 
 const char* kLine7Expected =
@@ -716,6 +741,21 @@ static void test_hash_log_format() {
         h.platform[0] = '\x01';
         const std::string head = oracle::FormatHashLogHeader(h);
         CHECK(Contains(head, ("# build=" + std::string(sizeof h.buildVersion, 'x') + " platform=_acos-arm64 ").c_str()));
+    }
+    // FASE 1.6 D1 (S2): a replay keeps the RECORDING's line 2 and names the REPLAYER on line 4.
+    {
+        oracle::Header live = MetaHeader();
+        std::snprintf(live.buildVersion, sizeof live.buildVersion, "%s", "replayer-build");
+        std::snprintf(live.buildType, sizeof live.buildType, "%s", "Debug");
+        std::snprintf(live.platform, sizeof live.platform, "%s", "windows-x64");
+        std::snprintf(live.compiler, sizeof live.compiler, "%s", "msvc 19");
+        live.binaryHash = 0x9999999999999999ull;
+        const std::string head = oracle::FormatHashLogHeader(MetaHeader(), live);
+        CHECK(Contains(head, "# build=base-5073d2e-17-g04dd07156 platform=macos-arm64 buildType=Release "));
+        CHECK(Contains(head, "binaryHash=0x3333333333333333\n"));
+        CHECK(Contains(head, "# writerBuild=replayer-build writerPlatform=windows-x64 writerBuildType=Debug "
+                             "writerCompiler=msvc_19 writerBinaryHash=0x9999999999999999\n# groups="));
+        CHECK(oracle::FormatHashLogHeader(MetaHeader(), MetaHeader()) == kMetaExpected);
     }
     char line[512];
     const int n = oracle::FormatHashLine(line, sizeof line, 7, SampleGroups());
@@ -751,9 +791,32 @@ static void test_hash_log_writer() {
         const int n0 = oracle::FormatHashLine(l0, sizeof l0, 0, SampleGroups());
         CHECK(n0 > 0 && s.rfind(std::string(kMetaExpected) + std::string(l0, (size_t) n0), 0) == 0);
         CHECK(s.size() > 9 && s.substr(s.size() - 6) == "END 3\n");
-        CHECK(std::count(s.begin(), s.end(), '\n') == 4 + 3 + 1);
+        CHECK(std::count(s.begin(), s.end(), '\n') == 5 + 3 + 1); // FASE 1.6 D1: five header lines
     }
-    // Zero iterations (immediate quit): the four header lines + END 0.
+    // FASE 1.6.4: the dump's `#hashline` is the very line the writer wrote last.
+    {
+        const auto pl = TempPath("writer-lastline.mk64hash");
+        oracle::HashLogWriter w;
+        CHECK(w.open(pl.string(), MetaHeader()));
+        CHECK(std::string(w.lastLine()).empty());
+        CHECK(w.write(0, SampleGroups()));
+        char l0[512];
+        const int n0 = oracle::FormatHashLine(l0, sizeof l0, 0, SampleGroups());
+        CHECK(n0 > 0 && std::string(w.lastLine()) == std::string(l0, (size_t) n0));
+        CHECK(w.close());
+    }
+    // A replay's log: the recording's identity on line 2, the replayer's on line 4.
+    {
+        const auto pr = TempPath("writer-replayer.mk64hash");
+        oracle::Header live = MetaHeader();
+        live.binaryHash = 0x9999999999999999ull;
+        oracle::HashLogWriter w;
+        CHECK(w.open(pr.string(), MetaHeader(), live));
+        CHECK(w.close());
+        const std::string s = ReadFile(pr);
+        CHECK(Contains(s, " binaryHash=0x3333333333333333\n") && Contains(s, " writerBinaryHash=0x9999999999999999\n"));
+    }
+    // Zero iterations (immediate quit): the five header lines + END 0.
     {
         const auto p0 = TempPath("writer-empty.mk64hash");
         oracle::HashLogWriter w;
@@ -3469,4 +3532,540 @@ static void test_cglobal_walk() {
         CHECK(hashed);
     }
     CHECK(n >= 690); // positive control: the walk's rows are there (728 at 1.4c)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// FASE 1.6 — replay-verify and the field dump. Expected values derived independently (python3 FNV-1a-64 / struct), never by
+// the code under test.
+
+static void test_hasher_string_sink() {
+    // FINDING 1.6.0-A: the bytes went through the raw h.bytes(), so a sink saw only `.size`. Each byte is now a named u8 —
+    // the SAME byte stream (python3: FNV-1a-64 over struct.pack('<Q', len) + bytes), so no hash changes.
+    {
+        oracle::Hasher plain;
+        oracle::put(plain, "s", std::string("ab"));
+        CHECK(plain.value() == 0x9c6001d328a94690ull);
+        CHECK(plain.byteCount() == 10);
+        oracle::Hasher empty;
+        oracle::put(empty, "s", std::string());
+        CHECK(empty.value() == 0xa8c7f832281a39c5ull);
+        oracle::Hasher track;
+        oracle::put(track, "ResourceName", std::string("mk:mario_raceway"));
+        CHECK(track.value() == 0xf1b8c642a840954cull);
+    }
+    {
+        RecordingSink sink;
+        oracle::Hasher h(&sink);
+        {
+            oracle::Hasher::Scope w(h, "world");
+            oracle::put(h, "ResourceName", std::string("a\xe9"));
+        }
+        oracle::Hasher plain;
+        oracle::put(plain, "ResourceName", std::string("a\xe9"));
+        CHECK(h.value() == plain.value()); // the sink never perturbs the hash
+        CHECK(sink.fields.size() == 3);
+        if (sink.fields.size() == 3) {
+            CHECK(sink.fields[0].path == "world.ResourceName.size" && sink.fields[0].type == "u64" && sink.fields[0].bits == 2);
+            CHECK(sink.fields[1].path == "world.ResourceName[0]" && sink.fields[1].type == "u8" && sink.fields[1].bits == 0x61);
+            // A high byte is the byte, never a sign-extended char.
+            CHECK(sink.fields[2].path == "world.ResourceName[1]" && sink.fields[2].type == "u8" && sink.fields[2].bits == 0xe9);
+        }
+    }
+}
+
+namespace {
+
+const std::vector<std::string> kVerifyGroups11 = { "rng",     "race",    "players",    "controllers", "objects", "actors",
+                                                   "oobjects", "cameras", "racearrays", "world",       "cglobals" };
+const std::vector<std::string> kVerifyGroups9 = { "rng",     "race",     "players", "controllers", "objects",
+                                                  "actors",  "oobjects", "cameras", "racearrays" };
+const char* kVerifyMeta = "# build=t platform=macos-arm64 buildType=Release compiler=c binaryHash=0x0000000000000001\n";
+constexpr size_t kPlayersIdx = 2, kObjectsIdx = 4; // positions in kVerifyGroups11 / kVerifyGroups9
+
+// `v` holds one value per group, then `all` = FNV-1a-64 over the group values as LE u64 (oracle::Combine's rule).
+void RecomputeAll(std::vector<uint64_t>& v) {
+    oracle::Hasher h;
+    for (size_t i = 0; i + 1 < v.size(); i++) {
+        h.WriteU64(v[i]);
+    }
+    v.back() = h.value();
+}
+
+using Tweak = std::function<void(uint32_t, std::vector<uint64_t>&)>;
+
+Tweak FlipFrom(size_t group, uint32_t from) {
+    return [group, from](uint32_t it, std::vector<uint64_t>& v) {
+        if (it >= from) {
+            v[group] ^= 0xff;
+            RecomputeAll(v);
+        }
+    };
+}
+
+// A synthetic `.mk64hash` v1 log: header, `n` data lines, `END n`. `tweak` may change any value of an iteration (the last
+// slot is `all`); `end` replaces the END line (nullptr = "END n\n", "" = none); `meta` replaces the metadata lines.
+std::string HashLogText(uint32_t n, const Tweak& tweak = nullptr, const char* end = nullptr,
+                        const std::string& meta = kVerifyMeta, const std::vector<std::string>& groups = kVerifyGroups11) {
+    std::string s = "MK64HASH 1\n" + meta + "# groups=";
+    for (const std::string& g : groups) {
+        s += g + ",";
+    }
+    s += "all\n";
+    char tok[64];
+    for (uint32_t it = 0; it < n; it++) {
+        std::vector<uint64_t> v(groups.size() + 1);
+        for (size_t g = 0; g < groups.size(); g++) {
+            v[g] = 0x1000ull * (it + 1) + g;
+        }
+        RecomputeAll(v);
+        if (tweak) {
+            tweak(it, v);
+        }
+        s += std::to_string(it);
+        for (size_t g = 0; g <= groups.size(); g++) {
+            std::snprintf(tok, sizeof tok, " %s=%016llx", g < groups.size() ? groups[g].c_str() : "all",
+                          (unsigned long long) v[g]);
+            s += tok;
+        }
+        s += "\n";
+    }
+    s += end == nullptr ? "END " + std::to_string(n) + "\n" : std::string(end);
+    return s;
+}
+
+struct VerifyOut {
+    int rc;
+    std::string out;
+};
+
+VerifyOut VerifyText(const std::string& a, const std::string& b) {
+    std::istringstream sa(a);
+    std::istringstream sb(b);
+    std::ostringstream out;
+    const int rc = oracle::VerifyStreams(sa, "A", sb, "B", out);
+    return VerifyOut{ rc, out.str() };
+}
+
+VerifyOut VerifyPaths(const std::string& a, const std::string& b) {
+    std::ostringstream out;
+    const int rc = oracle::VerifyFiles(a.c_str(), b.c_str(), out);
+    return VerifyOut{ rc, out.str() };
+}
+
+// Replaces the first `from` in `s`. The edit must apply: a no-op edit would test the unedited log.
+std::string Replace1(std::string s, const std::string& from, const std::string& to) {
+    const size_t p = s.find(from);
+    CHECK(p != std::string::npos);
+    if (p != std::string::npos) {
+        s.replace(p, from.size(), to);
+    }
+    return s;
+}
+
+// Every `key=value` token reduced to `key=` (and a `# groups=` list to `# groups=`): two headers with the same keys in the
+// same lines compare equal.
+std::string KeysOnly(const std::string& text) {
+    std::string out;
+    bool skipping = false;
+    for (char c : text) {
+        if (skipping && c != ' ' && c != '\n') {
+            continue;
+        }
+        skipping = false;
+        out += c;
+        if (c == '=') {
+            skipping = true;
+        }
+    }
+    return out;
+}
+
+std::string FirstLines(const std::string& s, int n) {
+    size_t p = 0;
+    for (int i = 0; i < n && p != std::string::npos; i++) {
+        p = s.find('\n', p);
+        if (p != std::string::npos) {
+            p++;
+        }
+    }
+    return p == std::string::npos ? s : s.substr(0, p);
+}
+
+} // namespace
+
+static void test_verify_reader() {
+    const std::string base = HashLogText(20);
+    // Identical: nothing but the verdict.
+    {
+        const VerifyOut r = VerifyText(base, base);
+        CHECK(r.rc == 0 && r.out == "IDENTICAL iters=20\n");
+    }
+    // The FIRST divergent iteration only: players from 17, objects too from 18 — no line about 18.
+    {
+        const std::string b = HashLogText(20, [](uint32_t it, std::vector<uint64_t>& v) {
+            if (it >= 17) {
+                v[kPlayersIdx] ^= 0xff;
+            }
+            if (it >= 18) {
+                v[kObjectsIdx] ^= 0xff;
+            }
+            RecomputeAll(v);
+        });
+        const VerifyOut r = VerifyText(base, b);
+        CHECK(r.rc == 1);
+        // players at 17 = 0x1000 * 18 + 2 = 0x12002; B flips its low byte.
+        CHECK(Contains(r.out, "DIVERGE iter=17 group=players a=0x0000000000012002 b=0x00000000000120fd\n"));
+        CHECK(Contains(r.out, "DIVERGE_GROUPS 17 players all\n"));
+        CHECK(!Contains(r.out, "iter=18") && !Contains(r.out, "DIVERGE_GROUPS 18") && !Contains(r.out, "IDENTICAL"));
+    }
+    // Two groups at the first divergent iteration: the first in `groups=` order is named; the list carries both + all.
+    {
+        const std::string b = HashLogText(20, [](uint32_t it, std::vector<uint64_t>& v) {
+            if (it == 5) {
+                v[kObjectsIdx] ^= 1;
+                v[kPlayersIdx] ^= 1;
+                RecomputeAll(v);
+            }
+        });
+        const VerifyOut r = VerifyText(base, b);
+        CHECK(r.rc == 1 && Contains(r.out, "DIVERGE iter=5 group=players ") &&
+              Contains(r.out, "DIVERGE_GROUPS 5 players objects all\n") && !Contains(r.out, "NOTE"));
+    }
+    // Only `all` differs: a hasher bug, not a simulation difference.
+    {
+        const std::string b = HashLogText(20, [](uint32_t it, std::vector<uint64_t>& v) {
+            if (it == 3) {
+                v.back() ^= 1;
+            }
+        });
+        const VerifyOut r = VerifyText(base, b);
+        CHECK(r.rc == 1 && Contains(r.out, "DIVERGE iter=3 group=all ") && Contains(r.out, "DIVERGE_GROUPS 3 all\n") &&
+              Contains(r.out, "NOTE all-only"));
+    }
+    // Unequal length over an identical common prefix is structural (D2): exit 2, the last common iteration named.
+    {
+        const VerifyOut r = VerifyText(base, HashLogText(18));
+        CHECK(r.rc == 2 && Contains(r.out, "LENGTH a=20 b=18 last_common_iter=17\n") && !Contains(r.out, "IDENTICAL"));
+        CHECK(Contains(VerifyText(HashLogText(18), base).out, "LENGTH a=18 b=20 last_common_iter=17\n"));
+        const VerifyOut z = VerifyText(base, HashLogText(0));
+        CHECK(z.rc == 2 && Contains(z.out, "LENGTH a=20 b=0 last_common_iter=none\n"));
+    }
+    // D2: a divergence inside the common prefix explains a length difference — LENGTH is information, the exit stays 1.
+    {
+        const VerifyOut r = VerifyText(base, HashLogText(18, FlipFrom(kPlayersIdx, 10)));
+        CHECK(r.rc == 1 && Contains(r.out, "DIVERGE iter=10 group=players ") &&
+              Contains(r.out, "LENGTH a=20 b=18 last_common_iter=17\n"));
+    }
+    // D6 (mutant M3): a divergence followed by a truncated tail is still invalid — 2 wins over 1.
+    {
+        const VerifyOut r = VerifyText(base, HashLogText(20, FlipFrom(kPlayersIdx, 10), ""));
+        CHECK(r.rc == 2 && Contains(r.out, "DIVERGE iter=10 ") && Contains(r.out, "reason=truncated"));
+    }
+    // ... and so is a malformed line in the LONGER log's tail, read after the shorter one ended (no LENGTH line then: the
+    // count of a broken log is not a length).
+    {
+        const std::string a = Replace1(base, "\n19 rng=", "\n19 rng=0x");
+        const VerifyOut r = VerifyText(a, HashLogText(18, FlipFrom(kPlayersIdx, 10)));
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=A line=23 reason=bad-hex rng\n") && !Contains(r.out, "LENGTH"));
+    }
+    // Truncation: a line cut mid-way (no '\n'); whole lines and no END; a cut END line.
+    {
+        const std::string cut = base.substr(0, base.find("\n19 rng=") + 30);
+        VerifyOut r = VerifyText(base, cut);
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=23 reason=truncated\n"));
+        r = VerifyText(base, HashLogText(20, nullptr, ""));
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=23 reason=truncated no-END\n"));
+        r = VerifyText(base, Replace1(base, "END 20\n", "END 20"));
+        CHECK(r.rc == 2 && Contains(r.out, "line=24 reason=truncated\n"));
+        r = VerifyText(base, "MK64HASH 1");
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=1 reason=truncated\n"));
+    }
+    // Strict tokens: exactly 16 lowercase hex digits, no prefix (iteration 0's rng is 0x1000, line 4).
+    for (const char* bad : { "rng=0x0000000000001000", "rng=000000000000100A", "rng=000000000001000", "rng=00000000000010000",
+                             "rng=-000000000001000", "rng=" }) {
+        const VerifyOut r = VerifyText(base, Replace1(base, "rng=0000000000001000", bad));
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=4 reason=bad-hex rng\n"));
+    }
+    {
+        VerifyOut r = VerifyText(base, Replace1(base, " race=0000000000001001", ""));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=expected-group race"));
+        r = VerifyText(base, Replace1(base, "rng=0000000000001000 race=0000000000001001",
+                                      "race=0000000000001001 rng=0000000000001000"));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=expected-group rng"));
+        r = VerifyText(base, Replace1(base, "\n1 rng=", " extra=0000000000000000\n1 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=extra-token"));
+        r = VerifyText(base, Replace1(base, "rng=0000000000001000 ", "rng=0000000000001000  "));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason="));                       // single spaces only
+    }
+    // Iterations: from 0, +1 per line, decimal digits only.
+    {
+        VerifyOut r = VerifyText(base, Replace1(base, "\n5 rng=", "\n6 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=9 reason=iteration-gap expected=5 got=6\n"));
+        r = VerifyText(base, Replace1(base, "\n0 rng=", "\n1 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=iteration-gap expected=0 got=1\n"));
+        for (const char* bad : { "-1", "+0", "0x0", "4294967296", "18446744073709551616", "a" }) {
+            r = VerifyText(base, Replace1(base, "\n0 rng=", std::string("\n") + bad + " rng="));
+            CHECK(r.rc == 2 && Contains(r.out, "line=4 reason=bad-iteration"));
+        }
+    }
+    // END: the count of data lines, the last line; nothing but blank lines after it.
+    {
+        VerifyOut r = VerifyText(base, Replace1(base, "END 20\n", "END 19\n"));
+        CHECK(r.rc == 2 && Contains(r.out, "line=24 reason=end-count\n"));
+        r = VerifyText(base, Replace1(base, "END 20\n", "END 20x\n"));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=end-count"));
+        r = VerifyText(base, base + "20 rng=0000000000000000\n");
+        CHECK(r.rc == 2 && Contains(r.out, "line=25 reason=data-after-end\n"));
+        r = VerifyText(base, base + "\n\n");
+        CHECK(r.rc == 0);
+    }
+    // A line longer than any writer produces (also what a binary file passed by mistake looks like).
+    {
+        const VerifyOut r = VerifyText(base, Replace1(base, "\n3 rng=", "\n" + std::string(5000, '9') + "\n3 rng="));
+        CHECK(r.rc == 2 && Contains(r.out, "line=7 reason=line-too-long"));
+    }
+    // Header.
+    {
+        VerifyOut r = VerifyText(base, "");
+        CHECK(r.rc == 2 && r.out == "MALFORMED file=B line=1 reason=empty\n");
+        r = VerifyText("", "");
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=A line=1 reason=empty\n") &&
+              Contains(r.out, "MALFORMED file=B line=1 reason=empty\n")); // both reported
+        r = VerifyText(base, Replace1(base, "MK64HASH 1\n", "MK64HASH 2\n"));
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=1 reason=bad-header\n"));
+        r = VerifyText(base, std::string("MK64REC1\x01\x00\x00\x00\xff\xfe", 14));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=bad-header"));
+        const std::string noGroups = Replace1(base, "# groups=", "# nogroups=");
+        r = VerifyText(base, noGroups);
+        CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=B line=4 reason=no-groups-line\n"));
+        r = VerifyText(base, Replace1(base, "# groups=rng,", "# groups=rng,,"));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=bad-groups"));
+        r = VerifyText(base, Replace1(base, "# groups=rng,race,", "# groups=rng,rng,"));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=bad-groups"));
+        r = VerifyText(base, Replace1(base, "# groups=", "# groups=rng,all\n# groups="));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=bad-groups"));
+        r = VerifyText(base, HashLogText(20, nullptr, nullptr, kVerifyMeta, kVerifyGroups9));
+        CHECK(r.rc == 2 &&
+              Contains(r.out, "GROUPS a=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,cglobals,all "
+                              "b=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,all\n"));
+        r = VerifyText(HashLogText(0), HashLogText(0));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=no-data") && !Contains(r.out, "IDENTICAL"));
+        r = VerifyText(base, Replace1(base, "END 20\n", ""));
+        CHECK(r.rc == 2 && Contains(r.out, "reason=truncated no-END"));
+        // Metadata needs no particular count or content: zero lines, or a line with tokens that are not key=value.
+        r = VerifyText(HashLogText(20, nullptr, nullptr, ""), HashLogText(20, nullptr, nullptr, "# just a comment\n"));
+        CHECK(r.rc == 0 && r.out == "IDENTICAL iters=20\n");
+    }
+    // CRLF line ends: the writer is LF-only, but a checkout with autocrlf must not turn a match into a failure.
+    {
+        std::string crlf;
+        for (char c : base) {
+            crlf += c == '\n' ? std::string("\r\n") : std::string(1, c);
+        }
+        CHECK(VerifyText(base, crlf).rc == 0);
+        CHECK(VerifyText(crlf, crlf).out == "IDENTICAL iters=20\n");
+    }
+    // META: informational, on the union of keys (D3), never an exit cause, never masking a divergence.
+    {
+        const std::string dbg = "# build=t platform=macos-arm64 buildType=Debug compiler=c binaryHash=0x0000000000000001\n";
+        VerifyOut r = VerifyText(base, HashLogText(20, nullptr, nullptr, dbg));
+        CHECK(r.rc == 0 && r.out == "META buildType a=Release b=Debug\nIDENTICAL iters=20\n");
+        const std::string writer = std::string(kVerifyMeta) +
+                                   "# writerBuild=t writerPlatform=macos-arm64 writerBuildType=Release writerCompiler=c "
+                                   "writerBinaryHash=0x00000000000000ff\n";
+        // S2: the writer line on one side only, either way; on both; on neither (every 1.4b / 1.4c log).
+        r = VerifyText(base, HashLogText(20, nullptr, nullptr, writer));
+        CHECK(r.rc == 0 && Contains(r.out, "META writerBinaryHash a=- b=0x00000000000000ff\n") &&
+              Contains(r.out, "META writerBuild a=- b=t\n") && Contains(r.out, "IDENTICAL iters=20\n"));
+        r = VerifyText(HashLogText(20, nullptr, nullptr, writer), base);
+        CHECK(r.rc == 0 && Contains(r.out, "META writerBinaryHash a=0x00000000000000ff b=-\n"));
+        r = VerifyText(HashLogText(20, nullptr, nullptr, writer), HashLogText(20, nullptr, nullptr, writer));
+        CHECK(r.rc == 0 && r.out == "IDENTICAL iters=20\n");
+        r = VerifyText(base, HashLogText(20, FlipFrom(kPlayersIdx, 7), nullptr, dbg));
+        CHECK(r.rc == 1 && Contains(r.out, "META buildType a=Release b=Debug\n") && Contains(r.out, "DIVERGE iter=7 "));
+    }
+}
+
+static void test_verify_fixtures() {
+    const std::string fx = ORACLE_FIXTURES_DIR;
+    auto path = [&](const char* n) { return fx + "/" + n + ".mk64hash"; };
+    VerifyOut r = VerifyPaths(path("verify-identical-a"), path("verify-identical-b"));
+    CHECK(r.rc == 0 && r.out == "IDENTICAL iters=20\n");
+    r = VerifyPaths(path("verify-diverge-17-players-a"), path("verify-diverge-17-players-b"));
+    CHECK(r.rc == 1);
+    // python3: fnv(b"17:players"), fnv(b"B17:players") — the generator's values for iteration 17.
+    CHECK(Contains(r.out, "DIVERGE iter=17 group=players a=0x1e853722569db05d b=0x9f66d4b98a26573d\n"));
+    CHECK(Contains(r.out, "DIVERGE_GROUPS 17 players all\n"));
+    CHECK(!Contains(r.out, "iter=18") && !Contains(r.out, "DIVERGE_GROUPS 18"));
+    r = VerifyPaths(path("verify-identical-a"), path("verify-truncated"));
+    CHECK(r.rc == 2 && Contains(r.out, "line=25 reason=truncated\n"));
+    // The 9-group pair: the count is read from `# groups=`, never assumed; and 11 against 9 is a GROUPS mismatch.
+    r = VerifyPaths(path("verify-9group-diverge-17-players-a"), path("verify-9group-diverge-17-players-b"));
+    CHECK(r.rc == 1 && Contains(r.out, "DIVERGE iter=17 group=players ") && Contains(r.out, "DIVERGE_GROUPS 17 players all\n"));
+    r = VerifyPaths(path("verify-identical-a"), path("verify-9group-diverge-17-players-a"));
+    CHECK(r.rc == 2 && Contains(r.out, "GROUPS a=") && Contains(r.out, ",cglobals,all b=") && Contains(r.out, ",racearrays,all\n"));
+    // Same file (also spelled differently), a missing file, a directory, an unreadable file.
+    r = VerifyPaths(path("verify-identical-a"), path("verify-identical-a"));
+    CHECK(r.rc == 2 && Contains(r.out, "reason=same-file"));
+    r = VerifyPaths(path("verify-identical-a"), fx + "/./verify-identical-a.mk64hash");
+    CHECK(r.rc == 2 && Contains(r.out, "reason=same-file"));
+    r = VerifyPaths(path("verify-identical-a"), "/nonexistent-dir/nonexistent.mk64hash");
+    CHECK(r.rc == 2 && Contains(r.out, "MALFORMED file=/nonexistent-dir/nonexistent.mk64hash reason=cannot-open"));
+    r = VerifyPaths(fx, path("verify-identical-a"));
+    CHECK(r.rc == 2 && Contains(r.out, "reason=cannot-open"));
+    {
+        const auto locked = TempPath("verify-locked.mk64hash");
+        std::filesystem::copy_file(path("verify-identical-b"), locked);
+        std::error_code ec;
+        std::filesystem::permissions(locked, std::filesystem::perms::none, ec);
+        const bool unreadable = !std::ifstream(locked); // false when running as root: then the case cannot be built
+        if (unreadable) {
+            r = VerifyPaths(path("verify-identical-a"), locked.string());
+            CHECK(r.rc == 2 && Contains(r.out, "reason=cannot-open"));
+        } else {
+            std::fprintf(stderr, "NOTE test_verify_fixtures: a mode-000 file is readable here (root?) — case skipped\n");
+        }
+        std::filesystem::permissions(locked, std::filesystem::perms::owner_all, ec);
+    }
+    // The fixtures are the format the writer emits, key for key and line for line — a verifier tested against a format
+    // nobody writes is a green test about nothing.
+    {
+        const std::string fixtureHead = FirstLines(ReadFile(path("verify-identical-a")), 5);
+        const std::string writerHead = oracle::FormatHashLogHeader(SampleHeader());
+        CHECK(KeysOnly(fixtureHead) == KeysOnly(writerHead));
+        CHECK(Contains(fixtureHead, "\n# groups=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,"
+                                    "cglobals,all\n"));
+        CHECK(Contains(writerHead, "\n# groups=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,"
+                                   "cglobals,all\n"));
+    }
+}
+
+static void test_verify_cli() {
+    OracleConfig cfg;
+    // D5: decimal digits only, canonical (1.3 parsed base 0, so `0x11` read as 17 and `017` as 15).
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-dump-at", "17" }, cfg) == -1 && cfg.dumpAtIteration == 17);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-dump-at", "0" }, cfg) == -1 && cfg.dumpAtIteration == 0);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-dump-at", "2147483647" }, cfg) == -1 && cfg.dumpAtIteration == 2147483647);
+    for (const char* bad : { "0x11", "017", "-1", "+5", "17x", "abc", "", "2147483648", "1e3", " 5", "5 " }) {
+        CHECK(Parse({ "--oracle-replay", "r", "--oracle-dump-at", bad }, cfg) == 2);
+    }
+    // It needs a run to dump, and never rides a no-window mode.
+    CHECK(Parse({ "--oracle-dump-at", "17" }, cfg) == 2);
+    const std::string fx = ORACLE_FIXTURES_DIR;
+    const std::string a = fx + "/verify-identical-a.mk64hash";
+    const std::string b = fx + "/verify-identical-b.mk64hash";
+    CHECK(Parse({ "--oracle-verify", a, b, "--oracle-dump-at", "3" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-dump-at", "3", "--oracle-verify", a, b }, cfg) == 2);
+    CHECK(Parse({ "--oracle-verify", a, b }, cfg) == 0); // the control: the same pair alone is valid
+    // --oracle-verify takes exactly two files.
+    CHECK(Parse({ "--oracle-verify" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-verify", a }, cfg) == 2);
+}
+
+static void test_dump_format() {
+    using oracle::FormatDumpValue;
+    CHECK(FormatDumpValue("f32", 0x80000000ull) == "f32 0x80000000 -0");
+    CHECK(FormatDumpValue("f32", 0x7fc00000ull) == "f32 0x7fc00000 nan");
+    CHECK(FormatDumpValue("f32", 0xffc00001ull) == "f32 0xffc00001 nan"); // sign + payload stay in the hex
+    CHECK(FormatDumpValue("f32", 0x7f800000ull) == "f32 0x7f800000 inf");
+    CHECK(FormatDumpValue("f32", 0xff800000ull) == "f32 0xff800000 -inf");
+    CHECK(FormatDumpValue("f32", 0x3fc00000ull) == "f32 0x3fc00000 1.5");
+    CHECK(FormatDumpValue("f32", 0x43a1c000ull) == "f32 0x43a1c000 323.5");
+    CHECK(FormatDumpValue("f32", 0x3eaaaaabull) == "f32 0x3eaaaaab 0.333333343"); // %.9g round-trips an f32 (python3)
+    CHECK(FormatDumpValue("f64", 0x3fb999999999999aull) == "f64 0x3fb999999999999a 0.10000000000000001");
+    CHECK(FormatDumpValue("f64", 0x8000000000000000ull) == "f64 0x8000000000000000 -0");
+    CHECK(FormatDumpValue("s16", 0xfffeull) == "s16 0xfffe -2");
+    CHECK(FormatDumpValue("s32", 0xffffffffull) == "s32 0xffffffff -1"); // the walk zero-extends signed values (1.4c dumps)
+    CHECK(FormatDumpValue("s8", 0x80ull) == "s8 0x80 -128");
+    CHECK(FormatDumpValue("s8", 0x7full) == "s8 0x7f 127");
+    CHECK(FormatDumpValue("u8", 0x41ull) == "u8 0x41 65");
+    CHECK(FormatDumpValue("u16", 0xfffeull) == "u16 0xfffe 65534");
+    CHECK(FormatDumpValue("u32", 0xffffffffull) == "u32 0xffffffff 4294967295");
+    CHECK(FormatDumpValue("u64", 0xffffffffffffffffull) == "u64 0xffffffffffffffff 18446744073709551615");
+    CHECK(FormatDumpValue("x9", 5) == "x9 0x0000000000000005 ?"); // an unknown tag: raw bits, never a guessed decimal
+    // A decimal-comma locale (Windows: setlocale ".UTF8" + the user's locale, Game.cpp:1034) must not reach the dump.
+    const char* current = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string saved = current != nullptr ? current : "C";
+    bool comma = false;
+    for (const char* loc : { "de_DE.UTF-8", "de_DE", "fr_FR.UTF-8", "German_Germany.1252" }) {
+        if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+            char probe[16];
+            std::snprintf(probe, sizeof probe, "%.1f", 1.5);
+            comma = std::strcmp(probe, "1,5") == 0; // positive control: this locale really prints a comma
+            if (comma) {
+                break;
+            }
+        }
+    }
+    if (comma) {
+        CHECK(FormatDumpValue("f32", 0x3fc00000ull) == "f32 0x3fc00000 1.5");
+        CHECK(FormatDumpValue("f64", 0x3fb999999999999aull) == "f64 0x3fb999999999999a 0.10000000000000001");
+    } else {
+        std::fprintf(stderr, "NOTE test_dump_format: no decimal-comma locale on this host — the locale case did not run\n");
+    }
+    std::setlocale(LC_NUMERIC, saved.c_str());
+}
+
+static void test_dump_file() {
+    // dump-N.txt beside the hash log; the current directory when the log path has no directory part.
+    CHECK(std::filesystem::path(oracle::DumpPathFor("/tmp/r1/r.mk64hash", 200)) ==
+          std::filesystem::path("/tmp/r1") / "dump-200.txt");
+    CHECK(oracle::DumpPathFor("r.mk64hash", 7) == "dump-7.txt");
+    // A synthetic walk through the dump's sink: the walk's own paths, and the hash of the same walk without a sink.
+    const auto p = TempPath("dump-walk.txt");
+    {
+        oracle::DumpFile d;
+        CHECK(d.open(p.string()) && d.isOpen());
+        oracle::FieldSink* sink = d.begin(17, "replay");
+        CHECK(sink != nullptr);
+        oracle::Hasher h(sink);
+        const float pos[3] = { 1.0f, -0.0f, 323.5f };
+        {
+            oracle::Hasher::Scope s(h, "p");
+            oracle::Hasher::Scope e(h, (size_t) 2);
+            oracle::put(h, "pos", pos);
+        }
+        oracle::put(h, "top", (int16_t) -2);
+        oracle::Hasher plain;
+        oracle::put(plain, "pos", pos);
+        oracle::put(plain, "top", (int16_t) -2);
+        CHECK(h.value() == plain.value()); // the sink never perturbs the hash
+        CHECK(d.finish("17 rng=0000000000000000 all=0000000000000000\n"));
+        CHECK(!d.isOpen());
+        CHECK(d.begin(18, "replay") == nullptr); // closed: never a write into nothing
+    }
+    CHECK(ReadFile(p) == "#mk64dump v1 iter=17 mode=replay\n"
+                         "p[2].pos[0] = f32 0x3f800000 1\n"
+                         "p[2].pos[1] = f32 0x80000000 -0\n"
+                         "p[2].pos[2] = f32 0x43a1c000 323.5\n"
+                         "top = s16 0xfffe -2\n"
+                         "#fields 4\n"
+                         "#hashline 17 rng=0000000000000000 all=0000000000000000\n");
+    // Never reached: a trailer naming the last iteration (none when no line was written), and the file is closed.
+    {
+        const auto q = TempPath("dump-not-reached.txt");
+        oracle::DumpFile d;
+        CHECK(d.open(q.string()));
+        CHECK(d.notReached(1440) && !d.isOpen());
+        CHECK(ReadFile(q) == "#not-reached last_iteration=1440\n");
+        const auto q0 = TempPath("dump-not-reached-0.txt");
+        oracle::DumpFile d0;
+        CHECK(d0.open(q0.string()) && d0.notReached(-1));
+        CHECK(ReadFile(q0) == "#not-reached last_iteration=none\n");
+    }
+    // finish() without begin(): refused.
+    {
+        const auto q = TempPath("dump-no-begin.txt");
+        oracle::DumpFile d;
+        CHECK(d.open(q.string()));
+        CHECK(!d.finish("0 all=0000000000000000\n"));
+        CHECK(d.notReached(-1));
+    }
+    // An unwritable directory: refused with the path (Oracle_Abort prints it, exit 4).
+    {
+        oracle::DumpFile d;
+        const auto bad = std::filesystem::temp_directory_path() / "mk64-no-such-dir" / "dump-3.txt";
+        CHECK(!d.open(bad.string()) && Contains(d.lastError, bad.string().c_str()) && !d.isOpen());
+        CHECK(d.begin(3, "record") == nullptr);
+    }
 }
