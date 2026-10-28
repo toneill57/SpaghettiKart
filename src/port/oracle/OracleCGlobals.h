@@ -643,9 +643,6 @@ inline constexpr CGlobalRow kCGlobalsHashed[] = {
     { "sIntroLogoTimer", "src/menu_items.c", "scalar" },
     { "sIntroModelMotionSpeed", "src/menu_items.c", "scalar" },
     { "sIntroModelSpeed", "src/menu_items.c", "scalar" },
-    { "sMenuTextureEntries", "src/menu_items.c", "scalar" },
-    { "sMenuTextureListIndex", "src/menu_items.c", "scalar" },
-    { "sMenuTextureMap", "src/menu_items.c", "scalar" },
     { "sTKMK00_LowResBuffer", "src/menu_items.c", "pool-ptr" },
     { "gBattleResultCursorSelection", "src/menus.c", "scalar" },
     { "gCharacterGridIsSelected", "src/menus.c", "scalar" },
@@ -2499,8 +2496,26 @@ inline constexpr CGlobalRow kCGlobalsExcluded[] = {
       "gDisplayListHead (host/CVar-dependent command counts)" },
     { "sMenuTextureList", "src/menu_items.c",
       "asset pointer: Slots only ever receive asset-name strings from MenuTexture.textureData (or NULL at "
-      "clear); readers just load/measure the texture. Slot occupancy is menu-flow state already counted by "
-      "sMenuTextureListIndex/Entries. Pixel edits are render-only." },
+      "clear); readers just load/measure the texture. Its occupancy is the texture cache below (render-only "
+      "since FASE 1.6 FINDING B). Pixel edits are render-only." },
+    // FASE 1.6 FINDING B: the menu's texture upload/dedup cache. Its content is a function of what was DRAWN —
+    // GAME_SELECT draws SPAGHETTI_VERSION (menu_items.c:6329, gated by gShowSpaghettiVersion, :6474-6476) one glyph
+    // texture per new character (print_text1 → load_menu_img, :2190) — so two builds replaying one recording differed
+    // here and nowhere else (v4b: 905..3932, cglobals only; identical once the version string was forced equal).
+    { "sMenuTextureEntries", "src/menu_items.c",
+      "render-only: Count of the texture cache. Readers: the load/dedup loops (menu_items.c:3713, 3736, 3761, 3792) "
+      "and load_texture (:3656-3660), all texture-path; the copy into D_8018DEE0[].menuTextureIndex (:4108, :4143), "
+      "itself read only by func_80099A94 (the render-only queue D_8018E060) and the display list (:4816-4818); "
+      "func_8009B8C4 (:4459) is dead code after its first return. No menu or race logic reads it." },
+    { "sMenuTextureListIndex", "src/menu_items.c",
+      "render-only: Next free sMenuTextureList slot. Read only by load_texture / load_texture_reset_cache "
+      "(menu_items.c:3649-3660, 3668-3681); reset by clear_menu_textures (:3697)." },
+    { "sMenuTextureMap", "src/menu_items.c",
+      "render-only: The cache entries {texture name, list offset}. Readers: the dedup loops (menu_items.c:3713, "
+      "3736, 3761, 3792), replace_texture (:3686-3687), func_8009A238 (:4055, an unused local), texture "
+      "loads / sizes / cache invalidation for the display list (:4293-4294, 4310-4311, 4326, 4341, 4358-4359, 4372, "
+      "4376-4377, 4393, 4410, 4414-4415, 4428, 4444, 4816-4818), func_8009B8C4 (:4459-4462, dead). "
+      "clear_menu_textures resets the counts but never the entries, so slots past the count are stale." },
     { "cpu_forBowser", "src/player_controller.c",
       "never written (every escape traced to a read): Only escape is the static initializer of cpu_forPlayer "
       "(player_controller.c:45). Its sole dereference, spawn_players.c:535, copies the pointer into a local "
