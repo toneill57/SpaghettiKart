@@ -74,6 +74,7 @@ static void test_verify_fixtures();        // 1.6.1: the committed fixtures thro
 static void test_verify_cli();             // 1.6.3 / 1.6.4: --oracle-verify usage, --oracle-dump-at parsing (D5)
 static void test_dump_format();            // 1.6.4: FormatDumpValue, locale-proof
 static void test_dump_file();              // 1.6.4: DumpSink on a walk, the dump file's header / trailer / path
+static void test_menu_texture_cache_excluded(); // 1.6 FINDING B: the menu texture cache depends on the drawn build string
 
 int main(int argc, char** argv) {
     // Packed offsets measured by the compiler that writes the files (FASE 1.5 Validation Commands): a byte patch of a
@@ -126,6 +127,7 @@ int main(int argc, char** argv) {
     test_verify_cli();
     test_dump_format();
     test_dump_file();
+    test_menu_texture_cache_excluded();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -4074,4 +4076,37 @@ static void test_dump_file() {
         CHECK(!d.open(bad.string()) && Contains(d.lastError, bad.string().c_str()) && !d.isOpen());
         CHECK(d.begin(3, "record") == nullptr);
     }
+}
+
+// FINDING 1.6-B: sMenuTextureMap / sMenuTextureEntries / sMenuTextureListIndex (and D_8018DEE0[].menuTextureIndex, a copy
+// of the count) are the menu's texture upload/dedup cache. Its content is a function of what was DRAWN, and GAME_SELECT
+// draws SPAGHETTI_VERSION (menu_items.c:6329): two builds of one commit range replaying one recording differed in
+// `cglobals` from v4b iteration 905 to the end with every other group identical, and forcing 1.4c's version string made
+// them identical. Render-only by its readers: excluded with the reader proof, never hashed again.
+static void test_menu_texture_cache_excluded() {
+    const char* cache[] = { "sMenuTextureEntries", "sMenuTextureListIndex", "sMenuTextureMap" };
+    for (const char* s : cache) {
+        bool hashed = false;
+        for (const oracle::CGlobalRow& r : oracle::kCGlobalsHashed) {
+            hashed = hashed || std::strcmp(r.symbol, s) == 0;
+        }
+        bool renderOnly = false;
+        for (const oracle::CGlobalRow& r : oracle::kCGlobalsExcluded) {
+            renderOnly = renderOnly || (std::strcmp(r.symbol, s) == 0 && std::string(r.rule).rfind("render-only:", 0) == 0 &&
+                                        Contains(r.rule, "menu_items.c:"));
+        }
+        if (hashed || !renderOnly) {
+            std::fprintf(stderr, "  %s: hashed=%d render-only row with menu_items.c lines=%d\n", s, hashed, renderOnly);
+        }
+        CHECK(!hashed && renderOnly);
+    }
+    const std::string src = ORACLE_SOURCE_DIR;
+    const std::string walk = ReadFile(src + "/port/oracle/OracleCGlobalsHash.cpp");
+    CHECK(Contains(walk, "ORACLE_CG(D_8018DEE0)")); // positive control: the probe reads the walk
+    CHECK(!Contains(walk, "ORACLE_CG(sMenuTexture"));
+    const std::string put = ReadFile(src + "/port/oracle/OracleCGlobalsPut.h");
+    const size_t at = put.find("#define ORACLE_D8018DEE0_FIELDS(F)");
+    const std::string fields = at == std::string::npos ? "" : put.substr(at, put.find('\n', at) - at);
+    CHECK(Contains(fields, "F(sequenceIndex)")); // positive control: the probe found the field list
+    CHECK(!Contains(fields, "menuTextureIndex"));
 }
