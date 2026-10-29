@@ -14,6 +14,7 @@
 #include <string>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
 #include "port/oracle/OracleGuards.h" // later sub-phases add their std-only headers here, always as "port/oracle/…"
 #include "port/oracle/OracleHash.h"
@@ -27,6 +28,7 @@
 #include "port/oracle/OracleCGlobals.h"
 #include "port/oracle/OracleVerify.h"
 #include "port/oracle/OracleDump.h"
+#include "port/oracle/OracleSetupRace.h"
 
 #include <cstddef> // offsetof (--print-offsets)
 
@@ -75,6 +77,10 @@ static void test_verify_cli();             // 1.6.3 / 1.6.4: --oracle-verify usa
 static void test_dump_format();            // 1.6.4: FormatDumpValue, locale-proof
 static void test_dump_file();              // 1.6.4: DumpSink on a walk, the dump file's header / trailer / path
 static void test_menu_texture_cache_excluded(); // 1.6 FINDING B: the menu texture cache depends on the drawn build string
+static void test_verify_groups_order();    // 1.6 should-fix S3 (tower T4): same count, two names swapped = GROUPS
+static void test_setup_race_decisions();   // 1.7.1: record / replay / legacy / override, and the 22026 alias
+static void test_setup_race_events();      // 1.7.3: the SETUP_RACE iterations and --oracle-info's listing
+static void test_cli_seed_flags();         // 1.7.3: --oracle-seed-override, --oracle-seed record-only, --oracle-no-seed-write
 
 int main(int argc, char** argv) {
     // Packed offsets measured by the compiler that writes the files (FASE 1.5 Validation Commands): a byte patch of a
@@ -128,6 +134,10 @@ int main(int argc, char** argv) {
     test_dump_format();
     test_dump_file();
     test_menu_texture_cache_excluded();
+    test_verify_groups_order();
+    test_setup_race_decisions();
+    test_setup_race_events();
+    test_cli_seed_flags();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -4109,4 +4119,183 @@ static void test_menu_texture_cache_excluded() {
     const std::string fields = at == std::string::npos ? "" : put.substr(at, put.find('\n', at) - at);
     CHECK(Contains(fields, "F(sequenceIndex)")); // positive control: the probe found the field list
     CHECK(!Contains(fields, "menuTextureIndex"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// FASE 1.6 should-fix S3, carried into the next sub-phase that touches the suite. B is self-consistent (its data tokens
+// follow its own header), so only comparing the lists by NAME and ORDER refuses it: compared by index, A and B hold equal
+// values and would read IDENTICAL (the tower's mutant T4). 1.4b's W10 swapped world / racearrays exactly so.
+static void test_verify_groups_order() {
+    std::vector<std::string> swapped = kVerifyGroups11;
+    std::swap(swapped[8], swapped[9]);
+    CHECK(swapped[8] == "world" && swapped[9] == "racearrays"); // the swap applied
+    const std::string a = HashLogText(20);
+    const std::string b = HashLogText(20, nullptr, nullptr, kVerifyMeta, swapped);
+    const VerifyOut r = VerifyText(a, b);
+    CHECK(r.rc == 2 && !Contains(r.out, "IDENTICAL"));
+    CHECK(Contains(r.out, "GROUPS a=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,cglobals,all "
+                          "b=rng,race,players,controllers,objects,actors,oobjects,cameras,world,racearrays,cglobals,all\n"));
+    CHECK(VerifyText(b, b).rc == 0); // control: B alone is a valid log
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// FASE 1.7 — the seed write at setup_race.
+
+static void test_setup_race_decisions() {
+    using namespace oracle;
+    const std::vector<uint32_t> cup{ 412, 9120, 17311, 25600 }; // a 4-race cup
+    SetupRaceInput base;
+    base.iteration = 412;
+    base.recordSeed = 0x1234;
+    base.headerSeed = 0x1234;
+    base.recordedIterations = &cup;
+
+    // Off: nothing at all — the vanilla seed carries over from the menus.
+    SetupRaceDecision d = DecideSetupRace(base);
+    CHECK(!d.writeSeed && !d.appendEvent && !d.fatal && !d.legacy && d.reason.empty());
+
+    // Record: the configured seed (not the header's: they are equal in a real run, so the test tells them apart), an event.
+    SetupRaceInput r = base;
+    r.mode = OracleMode::Record;
+    r.recordSeed = 0x0bad;
+    r.seedOverride = 0x4321; // replay-only (the CLI refuses it in a recording): the decision must not read it
+    d = DecideSetupRace(r);
+    CHECK(d.writeSeed && d.seed == 0x0bad && d.appendEvent && !d.fatal && !d.legacy);
+    // …with --oracle-no-seed-write: neither the write nor the event, so the recording replays as legacy.
+    r.seedWriteOff = true;
+    d = DecideSetupRace(r);
+    CHECK(!d.writeSeed && !d.appendEvent && !d.fatal);
+
+    // Replay: the HEADER seed, no event; the k-th call is matched against the k-th SETUP_RACE event.
+    SetupRaceInput p = base;
+    p.mode = OracleMode::Replay;
+    p.headerSeed = 0x0bad;
+    d = DecideSetupRace(p);
+    CHECK(d.writeSeed && d.seed == 0x0bad && !d.appendEvent && !d.fatal && !d.legacy);
+    p.ordinal = 3;
+    p.iteration = 25600;
+    d = DecideSetupRace(p);
+    CHECK(d.writeSeed && d.seed == 0x0bad && !d.fatal);
+    for (uint32_t wrong : { 25601u, 25599u, 0u }) { // later, earlier, and the startup iteration
+        p.iteration = wrong;
+        d = DecideSetupRace(p);
+        const std::string replayIter = "replay iteration=" + std::to_string(wrong);
+        CHECK(d.fatal && !d.writeSeed && Contains(d.reason, "SETUP_RACE #3 ") &&
+              Contains(d.reason, "recording iteration=25600") && Contains(d.reason, replayIter.c_str()));
+    }
+    p.ordinal = 4; // one race more than the recording holds
+    p.iteration = 30000;
+    d = DecideSetupRace(p);
+    CHECK(d.fatal && !d.writeSeed && Contains(d.reason, "setup_race #4 ") && Contains(d.reason, "replay iteration 30000") &&
+          Contains(d.reason, "recording has 4"));
+    // Past the end of the recording (live pads): no check, and the header seed is still written.
+    p.pastEndOfRecording = true;
+    d = DecideSetupRace(p);
+    CHECK(!d.fatal && d.writeSeed && d.seed == 0x0bad && !d.legacy);
+
+    // Override: written instead of the header seed, at every race.
+    SetupRaceInput o = base;
+    o.mode = OracleMode::Replay;
+    o.seedOverride = 0x4321;
+    d = DecideSetupRace(o);
+    CHECK(!d.fatal && d.writeSeed && d.seed == 0x4321);
+    o.ordinal = 2;
+    o.iteration = 17311;
+    d = DecideSetupRace(o);
+    CHECK(!d.fatal && d.writeSeed && d.seed == 0x4321);
+    o.seedOverride = 0; // 0 is a value, not "none" (-1)
+    d = DecideSetupRace(o);
+    CHECK(!d.fatal && d.writeSeed && d.seed == 0);
+    // …refused when it cannot differ from the recorded stream: the control would prove nothing.
+    o.seedOverride = 0x1234;
+    d = DecideSetupRace(o);
+    CHECK(d.fatal && !d.writeSeed && Contains(d.reason, "stream-equivalent") && Contains(d.reason, "0x1234"));
+    o.headerSeed = 0;
+    o.seedOverride = kSeedAliasOfZero; // 22026 ≡ 0 (random_u16 resets it first)
+    d = DecideSetupRace(o);
+    CHECK(d.fatal && !d.writeSeed && Contains(d.reason, "0x560a"));
+    o.headerSeed = kSeedAliasOfZero;
+    o.seedOverride = 0;
+    d = DecideSetupRace(o);
+    CHECK(d.fatal && !d.writeSeed);
+    CHECK(StreamEquivalent(0, 22026) && StreamEquivalent(22026, 0) && StreamEquivalent(0x1234, 0x1234));
+    CHECK(!StreamEquivalent(0x1234, 0x4321) && !StreamEquivalent(1, 22027) && !StreamEquivalent(0, 1) &&
+          !StreamEquivalent(22026, 22027));
+    CHECK(kSeedAliasOfZero == 22026);
+
+    // Legacy: a recording with NO SETUP_RACE event (every recording before 1.7) replays exactly as it was recorded.
+    const std::vector<uint32_t> none;
+    SetupRaceInput g = base;
+    g.mode = OracleMode::Replay;
+    g.recordedIterations = &none;
+    d = DecideSetupRace(g);
+    CHECK(d.legacy && !d.writeSeed && !d.appendEvent && !d.fatal);
+    g.ordinal = 7; // no ordinal check either: there is nothing to match
+    g.iteration = 999;
+    d = DecideSetupRace(g);
+    CHECK(d.legacy && !d.writeSeed && !d.fatal);
+    g.pastEndOfRecording = true;
+    d = DecideSetupRace(g);
+    CHECK(d.legacy && !d.writeSeed && !d.fatal);
+    g.recordedIterations = nullptr; // a null list is an empty one
+    d = DecideSetupRace(g);
+    CHECK(d.legacy && !d.writeSeed && !d.fatal);
+    // …and an override on it has no recorded write to contradict: refused, never a silent no-op.
+    g.seedOverride = 0x4321;
+    d = DecideSetupRace(g);
+    CHECK(d.fatal && !d.writeSeed && Contains(d.reason, "legacy"));
+}
+
+static void test_setup_race_events() {
+    using namespace oracle;
+    Recording r;
+    r.events = { EventRecord{ kRecSetupRace, 412 }, EventRecord{ kRecSetupRace, 9120 } };
+    CHECK(SetupRaceIterations(r) == (std::vector<uint32_t>{ 412, 9120 }));
+    CHECK(FormatSetupRaceInfo(r) == "replaySeedWrite=header\nsetup_race #0 iter=412\nsetup_race #1 iter=9120\n");
+    const Recording legacy;
+    CHECK(SetupRaceIterations(legacy).empty());
+    CHECK(FormatSetupRaceInfo(legacy) == "replaySeedWrite=legacy\n");
+    // Through a real file: WriteSample writes one event at iteration records / 2, and read() keeps it.
+    const auto path = TempPath("setup-race-info.mk64rec");
+    CHECK(WriteSample(path, 10, true, true));
+    Recording f;
+    std::string err;
+    CHECK(read(path.string(), f, err));
+    CHECK(f.pads.size() == 10); // positive control: the file was read
+    CHECK(SetupRaceIterations(f) == (std::vector<uint32_t>{ 5 }));
+    CHECK(FormatSetupRaceInfo(f) == "replaySeedWrite=header\nsetup_race #0 iter=5\n");
+}
+
+static void test_cli_seed_flags() {
+    OracleConfig cfg;
+    // --oracle-seed-override N: replay only, 0..0xFFFF, the whole token (1.3's parser rule, as --oracle-seed).
+    CHECK(Parse({ "--oracle-replay", "r" }, cfg) == -1 && cfg.seedOverride == -1); // default: none
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override", "0x4321" }, cfg) == -1 && cfg.seedOverride == 0x4321);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override", "17185" }, cfg) == -1 && cfg.seedOverride == 17185);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override", "0" }, cfg) == -1 && cfg.seedOverride == 0);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override", "65535" }, cfg) == -1 && cfg.seedOverride == 0xFFFF);
+    for (const char* bad : { "70000", "65536", "-1", "+1", "0x43zz", "", "abc", "1.5" }) {
+        CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override", bad }, cfg) == 2);
+    }
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed-override" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-seed-override", "1" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-seed-override", "1" }, cfg) == 2);
+    // --oracle-seed is record-only: a replay writes the HEADER's seed (the control is --oracle-seed-override).
+    CHECK(Parse({ "--oracle-record", "x" }, cfg) == -1 && cfg.seed == 0x1234 && !cfg.seedSetOnCli);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-seed", "5" }, cfg) == -1 && cfg.seed == 5 && cfg.seedSetOnCli);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-seed", "5" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-seed", "5" }, cfg) == 2); // with the oracle off it would silently do nothing
+    // --oracle-no-seed-write: record only, and it contradicts an explicit seed.
+    CHECK(Parse({ "--oracle-record", "x" }, cfg) == -1 && !cfg.noSeedWrite);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-no-seed-write" }, cfg) == -1 && cfg.noSeedWrite);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-no-seed-write" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-no-seed-write" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-no-seed-write", "--oracle-seed", "5" }, cfg) == 2);
+    // Never beside a no-window mode (1.3 review fix 6): refused, not silently ignored.
+    const auto rec = TempPath("cli-seed-info.mk64rec");
+    CHECK(WriteSample(rec, 2, false, true));
+    CHECK(Parse({ "--oracle-info", rec.string() }, cfg) == 0); // control: the info itself is fine
+    CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-seed-override", "1" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-seed", "1" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-no-seed-write" }, cfg) == 2);
 }

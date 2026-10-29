@@ -13,7 +13,10 @@ struct OracleConfig {
     std::string replayPath;  // --oracle-replay <path>
     std::string hashLogPath; // --oracle-hash-log <path>; defaults to <record|replay path>.mk64hash
     bool hashLogDefaulted = false; // FASE 1.5: no --oracle-hash-log given (a replay refuses an existing default)
-    uint16_t seed = 0x1234;  // --oracle-seed N  (FASE 1.7)
+    uint16_t seed = 0x1234;  // --oracle-seed N  (FASE 1.7: written to gRandomSeed16 before every setup_race, record only)
+    bool seedSetOnCli = false;  // --oracle-seed was given (a replay refuses it: it writes the header's seed)
+    int32_t seedOverride = -1;  // --oracle-seed-override N (replay only; FASE 1.7 negative control), -1 = none
+    bool noSeedWrite = false;   // --oracle-no-seed-write (record only): no write, no SETUP_RACE event ⇒ replays as legacy
     bool exitAtEnd = false;
     int32_t dumpAtIteration = -1; // --oracle-dump-at N (FASE 1.6)
     int32_t probeTickAt = -1;     // --oracle-probe-tick-at N: inject gTickLogic = 3 at iteration N (replay only)
