@@ -81,6 +81,9 @@ static void test_verify_groups_order();    // 1.6 should-fix S3 (tower T4): same
 static void test_setup_race_decisions();   // 1.7.1: record / replay / legacy / override, and the 22026 alias
 static void test_setup_race_events();      // 1.7.3: the SETUP_RACE iterations and --oracle-info's listing
 static void test_cli_seed_flags();         // 1.7.3: --oracle-seed-override, --oracle-seed record-only, --oracle-no-seed-write
+static void test_seed_alias_classes();     // 1.7 review: every pair of seeds random_u16 maps to one stream (critic)
+static void test_replay_past_end();        // 1.7 review: "past the end" holds AT the hook of iteration N = pads.size()
+static void test_seed_override_problem();  // 1.7 review: a vacuous / legacy override is refused at load, raced or not
 
 int main(int argc, char** argv) {
     // Packed offsets measured by the compiler that writes the files (FASE 1.5 Validation Commands): a byte patch of a
@@ -138,6 +141,9 @@ int main(int argc, char** argv) {
     test_setup_race_decisions();
     test_setup_race_events();
     test_cli_seed_flags();
+    test_seed_alias_classes();
+    test_replay_past_end();
+    test_seed_override_problem();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -4298,4 +4304,129 @@ static void test_cli_seed_flags() {
     CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-seed-override", "1" }, cfg) == 2);
     CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-seed", "1" }, cfg) == 2);
     CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-no-seed-write" }, cfg) == 2);
+    const std::string fx = ORACLE_FIXTURES_DIR;
+    const std::string a = fx + "/verify-identical-a.mk64hash";
+    const std::string b = fx + "/verify-identical-b.mk64hash";
+    CHECK(Parse({ "--oracle-verify", a, b }, cfg) == 0); // control: the pair alone verifies
+    CHECK(Parse({ "--oracle-verify", a, b, "--oracle-seed-override", "1" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-verify", a, b, "--oracle-seed", "1" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-no-seed-write", "--oracle-verify", a, b }, cfg) == 2);
+}
+
+namespace {
+
+// An independent transcription of random_u16 (src/racing/math_util.c:1010-1036) — the test's own, never the code under
+// test. The state after one call IS the output, so two seeds with one first output give one stream forever.
+uint16_t RandomU16Step(uint16_t seed) {
+    uint16_t s = seed == 22026 ? 0 : seed;
+    uint16_t t1 = (uint16_t) ((s & 0x00FF) << 8);
+    t1 = (uint16_t) (t1 ^ s);
+    s = (uint16_t) (((t1 & 0x00FF) << 8) + ((t1 & 0xFF00) >> 8));
+    t1 = (uint16_t) (((t1 & 0x00FF) << 1) ^ s);
+    const uint16_t t2 = (uint16_t) ((t1 >> 1) ^ 0xFF80);
+    if ((t1 & 1) == 0) {
+        s = t2 == 43605 ? 0 : (uint16_t) (t2 ^ 0x1FF4);
+    } else {
+        s = (uint16_t) (t2 ^ 0x8180);
+    }
+    return s;
+}
+
+} // namespace
+
+static void test_seed_alias_classes() {
+    // Group all 65536 seeds by first output: every class of two or more must be StreamEquivalent pairwise.
+    std::map<uint16_t, std::vector<uint16_t>> byOutput;
+    for (uint32_t s = 0; s <= 0xFFFF; s++) {
+        byOutput[RandomU16Step((uint16_t) s)].push_back((uint16_t) s);
+    }
+    size_t classes = 0;
+    for (const auto& kv : byOutput) {
+        if (kv.second.size() < 2) {
+            continue;
+        }
+        classes++;
+        for (uint16_t x : kv.second) {
+            for (uint16_t y : kv.second) {
+                if (!oracle::StreamEquivalent(x, y)) {
+                    std::fprintf(stderr, "  seeds 0x%04x and 0x%04x share first output 0x%04x\n", x, y, kv.first);
+                }
+                CHECK(oracle::StreamEquivalent(x, y));
+            }
+        }
+    }
+    CHECK(classes == 2); // measured 2026-10-29: {0x0000, 0x560a} -> 0xe074 and {0x06fd, 0x54aa} -> 0x0000
+    CHECK(byOutput.size() == 65534);
+    CHECK(RandomU16Step(0) == 0xe074 && RandomU16Step(0x06FD) == 0 && RandomU16Step(0x54AA) == 0); // the transcription
+    // …and no seed is equivalent to a seed with a different first output (every seed against its neighbours, both
+    // directions, plus a deterministic spread of far pairs).
+    uint32_t wrong = 0;
+    for (uint32_t s = 0; s <= 0xFFFF; s++) {
+        for (uint32_t d : { 1u, 2u, 0x100u, 0x1234u, 0x8000u }) {
+            const uint16_t a = (uint16_t) s, b = (uint16_t) (s + d);
+            if (RandomU16Step(a) != RandomU16Step(b) && oracle::StreamEquivalent(a, b)) {
+                wrong++;
+            }
+        }
+        const uint16_t far = (uint16_t) (s * 40503u + 12345u);
+        if (RandomU16Step((uint16_t) s) != RandomU16Step(far) && oracle::StreamEquivalent((uint16_t) s, far)) {
+            wrong++;
+        }
+    }
+    CHECK(wrong == 0);
+    // The decision refuses the second pair too (header 0x54aa, override 0x06fd, and the reverse).
+    const std::vector<uint32_t> one{ 100 };
+    oracle::SetupRaceInput in;
+    in.mode = OracleMode::Replay;
+    in.iteration = 100;
+    in.recordedIterations = &one;
+    in.headerSeed = 0x54AA;
+    in.seedOverride = 0x06FD;
+    CHECK(oracle::DecideSetupRace(in).fatal);
+    in.headerSeed = 0x06FD;
+    in.seedOverride = 0x54AA;
+    CHECK(oracle::DecideSetupRace(in).fatal);
+    in.seedOverride = 0x06FE; // control: a neighbour is a real control
+    CHECK(!oracle::DecideSetupRace(in).fatal);
+}
+
+// The hook runs BEFORE read_controllers(), and the replay learns it is past its last PADS record only inside that read
+// (OnEndOfRecording sets sLive). So at the hook of iteration N = pads.size() "past the end" must already hold, or a race
+// starting on that iteration aborts a valid replay.
+static void test_replay_past_end() {
+    using oracle::ReplayIterationPastEnd;
+    CHECK(!ReplayIterationPastEnd(0, 10, false));
+    CHECK(!ReplayIterationPastEnd(9, 10, false));
+    CHECK(ReplayIterationPastEnd(10, 10, false)); // the first iteration with no recorded PADS: the case the review found
+    CHECK(ReplayIterationPastEnd(11, 10, false));
+    CHECK(ReplayIterationPastEnd(3, 10, true)); // live pads (sLive) is past the end whatever the index
+    CHECK(ReplayIterationPastEnd(0, 0, false)); // a 0-PADS recording: every iteration
+    // With it, a race at iteration N beyond the recorded events writes the header seed instead of aborting.
+    const std::vector<uint32_t> ev{ 40 };
+    oracle::SetupRaceInput in;
+    in.mode = OracleMode::Replay;
+    in.headerSeed = 0x1234;
+    in.recordedIterations = &ev;
+    in.ordinal = 1;
+    in.iteration = 120;
+    in.pastEndOfRecording = ReplayIterationPastEnd(in.iteration, 120, false);
+    const oracle::SetupRaceDecision d = oracle::DecideSetupRace(in);
+    CHECK(!d.fatal && d.writeSeed && d.seed == 0x1234);
+    in.pastEndOfRecording = ReplayIterationPastEnd(119, 120, false); // control: inside the recording it is still refused
+    in.iteration = 119;
+    CHECK(oracle::DecideSetupRace(in).fatal);
+}
+
+// Checked when the recording loads (exit 2, before iteration 0 is hashed): an override that cannot contradict anything is a
+// usage error whether or not the replay ever reaches a race. "" = accepted.
+static void test_seed_override_problem() {
+    using oracle::SeedOverrideProblem;
+    CHECK(SeedOverrideProblem(0, 0x1234, -1).empty());  // no override: never a problem, legacy or not
+    CHECK(SeedOverrideProblem(4, 0x1234, -1).empty());
+    CHECK(SeedOverrideProblem(4, 0x1234, 0x4321).empty()); // a real control
+    CHECK(SeedOverrideProblem(4, 0x1234, 0).empty());
+    CHECK(Contains(SeedOverrideProblem(0, 0x1234, 0x4321), "legacy")); // nothing was written at record time
+    CHECK(Contains(SeedOverrideProblem(4, 0x1234, 0x1234), "stream-equivalent"));
+    CHECK(Contains(SeedOverrideProblem(4, 0, 22026), "stream-equivalent"));
+    CHECK(Contains(SeedOverrideProblem(1, 0x54AA, 0x06FD), "stream-equivalent"));
 }

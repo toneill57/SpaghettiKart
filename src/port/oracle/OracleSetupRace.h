@@ -37,8 +37,19 @@ struct SetupRaceDecision {
     std::string reason;
 };
 
-bool StreamEquivalent(uint16_t a, uint16_t b); // a == b, or both in {0, 22026}
+// a and b give one random_u16 stream: equal, or in one alias class (the state after a call IS its output, so seeds with
+// one first output never part). Enumerated over all 65536 seeds (test_seed_alias_classes): exactly {0, 22026} and
+// {0x06fd, 0x54aa}.
+bool StreamEquivalent(uint16_t a, uint16_t b);
 SetupRaceDecision DecideSetupRace(const SetupRaceInput& in);
+
+// Replay, at the hook of `iteration`: no recorded PADS is left for it. True from iteration N = recordedPads on, BEFORE the
+// pads read of N sets `live` (the hook runs before read_controllers()).
+bool ReplayIterationPastEnd(uint32_t iteration, size_t recordedPads, bool live);
+
+// Replay, at load: why --oracle-seed-override cannot be a control on this recording ("" = it can). A legacy recording
+// (0 events) wrote nothing to contradict; a stream-equivalent value cannot differ. seedOverride -1 = none.
+std::string SeedOverrideProblem(size_t setupRaceEvents, uint16_t headerSeed, int32_t seedOverride);
 
 // The SETUP_RACE event iterations of a recording, in file order.
 std::vector<uint32_t> SetupRaceIterations(const Recording& r);

@@ -68,6 +68,14 @@ oracle::SetupRaceDecision oracle::DecideSetupRace(const SetupRaceInput& in) {
     return d;
 }
 
+bool oracle::ReplayIterationPastEnd(uint32_t, size_t, bool live) { // RED stub (review round)
+    return live;
+}
+
+std::string oracle::SeedOverrideProblem(size_t, uint16_t, int32_t) { // RED stub (review round)
+    return "";
+}
+
 std::vector<uint32_t> oracle::SetupRaceIterations(const Recording& r) {
     std::vector<uint32_t> out;
     for (const EventRecord& e : r.events) {
