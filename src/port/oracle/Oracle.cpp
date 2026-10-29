@@ -10,21 +10,27 @@
 #include "OracleHashLog.h"
 #include "OracleStateHash.h"
 #include "OracleDump.h"
+#include "OracleSetupRace.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <spdlog/spdlog.h>
 
 #include "engine/editor/Editor.h" // Editor_IsEnabled (C bridge, Editor.h:63)
+#include "engine/World.h"         // World::GetCurrentCup (the setup_race log line)
+#include "port/Game.h"            // GetWorld()
 
 extern "C" {
-#include "main.h"          // gTickLogic (extern s32, main.h:162)
+#include "main.h"          // gTickLogic (extern s32, main.h:162), gDemoMode (:208), gModeSelection (:216)
 #include "code_800029B0.h" // sIsController1Unplugged (extern s16, code_800029B0.h:159)
+#include "code_80005FD0.h" // D_80163348[2] (:345), the GP rivals picked in the menu (FASE 1.7 probe c19, log only)
 #include "menus.h"         // gDebugMenuSelection (extern s8, menus.h:235), DEBUG_MENU_OPTION_SELECTED (menus.h:129)
-#include "buffers/random.h" // gRandomSeed16 (the straddle self-test flips it)
+#include "defines.h"       // GRAND_PRIX (:156)
+#include "buffers/random.h" // gRandomSeed16 (the straddle self-test flips it; FASE 1.7 writes it at setup_race)
 // libultraship/src/libultraship/libultra/os.cpp:11 — osContGetReadData memsets this many pads into gControllerPads[4]
 // (src/main.c:104). MAXCONTROLLERS is 4, or 6 under _HW_VERSION_1 (libultra/os.h:13-17; T6 C15).
 extern uint8_t __osMaxControllers;
@@ -51,6 +57,10 @@ oracle::ReplayCursor sCursor(sRecording); // binds by reference; used only after
 bool sReplayLoaded = false;
 bool sLive = false;        // the recording is exhausted and live pads are fed (no --oracle-exit-at-end)
 bool sReplayEnded = false; // the end of the recording was reached (exit-at-end or the switch to live pads)
+
+// FASE 1.7. Replay: the recording's SETUP_RACE iterations in file order (set once by EnsureLoaded); empty = legacy.
+std::vector<uint32_t> sRecordedSetupIters;
+uint32_t sSetupRaceOrdinal = 0; // setup_race() calls seen so far, record and replay
 
 // Hash cost (logged once at iteration 0 and summarised at shutdown).
 uint64_t sHashMicrosTotal = 0;
@@ -125,6 +135,11 @@ void EnsureOpened() {
     }
     SPDLOG_WARN("oracle: record {} binaryHash=0x{:016x} gameArchiveHash=0x{:016x}", cfg.recordPath, sHeader.binaryHash,
                 sHeader.gameArchiveHash);
+    if (cfg.noSeedWrite) {
+        SPDLOG_WARN("oracle: seed write OFF (--oracle-no-seed-write): no SETUP_RACE event, the recording replays as legacy");
+    } else {
+        SPDLOG_WARN("oracle: seed write ON: gRandomSeed16 = 0x{:04x} before every setup_race", cfg.seed);
+    }
     LogIdentity(sHeader, probe);
     sOpened = true;
 }
@@ -192,6 +207,15 @@ void EnsureLoaded() {
     }
     SPDLOG_WARN("oracle: replay {} — {} PADS, {} events, cleanEnd={}, hash log {}", cfg.replayPath, sRecording.pads.size(),
                 sRecording.events.size(), sRecording.cleanEnd, cfg.hashLogPath);
+    sRecordedSetupIters = oracle::SetupRaceIterations(sRecording);
+    if (sRecordedSetupIters.empty()) {
+        SPDLOG_WARN("oracle: replay seed write: LEGACY (no SETUP_RACE event): gRandomSeed16 is never written, as at record "
+                    "time");
+    } else {
+        SPDLOG_WARN("oracle: replay seed write: 0x{:04x}{} before each of {} recorded setup_race calls",
+                    cfg.seedOverride >= 0 ? (unsigned) cfg.seedOverride : (unsigned) sRecording.header.seed,
+                    cfg.seedOverride >= 0 ? " (OVERRIDE)" : "", sRecordedSetupIters.size());
+    }
     sReplayLoaded = true;
 }
 
@@ -486,7 +510,56 @@ void Oracle_ProbeAfterAudio() {
     }
 }
 
-// Stubs: owned by later sub-phases (cross-doc interface contract, plan.md).
-
-extern "C" void Oracle_OnSetupRace(void) { // FASE 1.7
+// FASE 1.7 — src/main.c `case RACING:`, the line before setup_race() (its sole call site, one call per race). It runs
+// BEFORE read_controllers() in the same thread5_iteration, so sIteration already is the index this iteration's PADS record
+// and hash line will carry. The seed goes in before setup_race(), which consumes RNG itself on the first GP course
+// (spawn_players.c random_int(7)). The same seed every race is deliberate: determinism needs a known seed, not a new one.
+// Fase 3 reuses this hook for the two-peer start barrier.
+extern "C" void Oracle_OnSetupRace(void) {
+    const OracleConfig& cfg = Oracle_Config();
+    if (cfg.mode == OracleMode::Off) {
+        return; // vanilla: the seed carries over from the menus, untouched
+    }
+    const oracle::Recording* rec = nullptr;
+    if (cfg.mode == OracleMode::Replay) {
+        rec = Oracle_ReplayRecording();
+        if (rec == nullptr) {
+            Oracle_Abort("setup_race: replay without a loaded recording");
+        }
+    }
+    const uint16_t preSeed = gRandomSeed16; // T2 c18: the phase the menus left
+    oracle::SetupRaceInput in;
+    in.mode = cfg.mode;
+    in.iteration = sIteration;
+    in.ordinal = sSetupRaceOrdinal;
+    in.recordSeed = cfg.seed;
+    in.headerSeed = rec != nullptr ? rec->header.seed : 0;
+    in.seedOverride = cfg.seedOverride;
+    in.recordedIterations = &sRecordedSetupIters;
+    in.pastEndOfRecording = sLive;
+    in.seedWriteOff = cfg.noSeedWrite;
+    const oracle::SetupRaceDecision d = oracle::DecideSetupRace(in);
+    if (d.fatal) {
+        Oracle_Abort(FormatReason("setup_race", d.reason));
+    }
+    if (d.appendEvent && !sWriter.writeEvent(oracle::kRecSetupRace, sIteration)) {
+        Oracle_Abort(FormatReason("record write (SETUP_RACE)", sWriter.lastError));
+    }
+    if (d.writeSeed) {
+        gRandomSeed16 = d.seed;
+    }
+    const char* mode = cfg.mode == OracleMode::Record ? (cfg.noSeedWrite ? "record-noseed" : "record")
+                       : d.legacy                     ? "replay-legacy"
+                       : sLive                        ? "replay-live"
+                                                      : "replay";
+    const Cup* cup = GetWorld() != nullptr ? GetWorld()->GetCurrentCup() : nullptr;
+    char seed[16];
+    std::snprintf(seed, sizeof seed, d.writeSeed ? "0x%04x" : "unwritten", (unsigned) d.seed);
+    // WARN, not INFO: Release logs at warn, so an INFO line never reaches the log the probes read.
+    SPDLOG_WARN("oracle: setup_race #{} iter={} mode={} pre_seed=0x{:04x} seed={}{} gp={} cupPos={} demo={} "
+                "D_80163348=[{},{}]",
+                sSetupRaceOrdinal, sIteration, mode, preSeed, seed,
+                d.writeSeed && cfg.seedOverride >= 0 ? " (OVERRIDE)" : "", gModeSelection == GRAND_PRIX ? 1 : 0,
+                cup != nullptr ? (long long) cup->CursorPosition : -1LL, gDemoMode, D_80163348[0], D_80163348[1]);
+    sSetupRaceOrdinal++;
 }

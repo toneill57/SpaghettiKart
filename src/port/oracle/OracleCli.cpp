@@ -1,5 +1,6 @@
 #include "OracleCli.h"
 #include "OracleRecording.h"
+#include "OracleSetupRace.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -88,6 +89,14 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
                 return Usage(a + " needs a value in 0..0xFFFF");
             }
             cfg.seed = (uint16_t) n;
+            cfg.seedSetOnCli = true;
+        } else if (a == "--oracle-seed-override") { // FASE 1.7 negative control (replay only, checked below)
+            if (!need() || !ParseUnsigned(value, 0, 0xFFFF, n)) {
+                return Usage(a + " needs a value in 0..0xFFFF");
+            }
+            cfg.seedOverride = (int32_t) n;
+        } else if (a == "--oracle-no-seed-write") { // FASE 1.7, record only: keeps F1 studiable unmasked (1.6b)
+            cfg.noSeedWrite = true;
         } else if (a == "--oracle-exit-at-end") {
             cfg.exitAtEnd = true;
         } else if (a == "--oracle-dump-at") {
@@ -130,9 +139,10 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
     const int noWindowModes = (infoPath != nullptr ? 1 : 0) + (verifyA != nullptr ? 1 : 0);
     const bool anyProbe = cfg.probeTickAt >= 0 || cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeSelftest;
     const bool dumpAt = cfg.dumpAtIteration >= 0;
-    if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt))) {
+    const bool seedFlags = cfg.seedSetOnCli || cfg.seedOverride >= 0 || cfg.noSeedWrite;
+    if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt || seedFlags))) {
         return Usage("--oracle-info / --oracle-verify run alone (no window, no --oracle-record / --oracle-replay, no probe, "
-                     "no --oracle-dump-at)");
+                     "no --oracle-dump-at, no seed flag)");
     }
     if (infoPath != nullptr) {
         return Oracle_PrintInfo(infoPath);
@@ -154,6 +164,21 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
     }
     if (cfg.probeSelftest && !cfg.probeStraddle) {
         return Usage("--oracle-probe-selftest is the control of --oracle-probe-straddle: pass both");
+    }
+    // FASE 1.7: a seed flag in the wrong mode would silently do nothing.
+    if (cfg.seedOverride >= 0 && cfg.mode != OracleMode::Replay) {
+        return Usage("--oracle-seed-override is replay-only");
+    }
+    if (cfg.seedSetOnCli && cfg.mode != OracleMode::Record) {
+        return Usage("--oracle-seed is record-only; a replay writes the recording's header seed (the control is "
+                     "--oracle-seed-override)");
+    }
+    if (cfg.noSeedWrite && cfg.mode != OracleMode::Record) {
+        return Usage("--oracle-no-seed-write is record-only (a recording made with it has no SETUP_RACE event and replays "
+                     "as legacy)");
+    }
+    if (cfg.noSeedWrite && cfg.seedSetOnCli) {
+        return Usage("--oracle-no-seed-write and --oracle-seed contradict each other");
     }
     if (cfg.mode != OracleMode::Off && cfg.hashLogPath.empty()) {
         cfg.hashLogPath = (cfg.mode == OracleMode::Record ? cfg.recordPath : cfg.replayPath) + ".mk64hash";
@@ -186,5 +211,6 @@ int Oracle_PrintInfo(const char* path) {
                 (ull) h.configHash, (ull) h.fpWord);
     std::printf("tickLogic=%d\nskipIntro=%d\nseed=0x%04x\n", h.tickLogic, h.skipIntro, (unsigned) h.seed);
     std::printf("pads=%zu\nevents=%zu\ncleanEnd=%s\n", r.pads.size(), r.events.size(), r.cleanEnd ? "true" : "false");
-    return 0; // FASE 1.7 appends one "setup_race #k iter=N" line per SETUP_RACE event
+    std::fputs(oracle::FormatSetupRaceInfo(r).c_str(), stdout); // FASE 1.7: replaySeedWrite= + one line per SETUP_RACE
+    return 0;
 }

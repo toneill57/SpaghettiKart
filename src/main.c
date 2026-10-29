@@ -1115,6 +1115,7 @@ void update_gamestate(void) {
              * In laymens terms, random_u16() outputs the same value every time.
              */
             // init_segment_racing();
+            Oracle_OnSetupRace(); // FASE 1.7 — oracle mode only: gRandomSeed16 = the recording's seed; SETUP_RACE event
             setup_race();
             TrackBrowser_ResetSelectedTrack(); // Same function as gCurrentlyLoadedTrackAddr
             break;
