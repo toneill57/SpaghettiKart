@@ -3,8 +3,39 @@
 #include <cstdio>
 
 bool oracle::StreamEquivalent(uint16_t a, uint16_t b) {
-    auto canon = [](uint16_t s) { return s == kSeedAliasOfZero ? (uint16_t) 0 : s; };
+    // The two alias classes of random_u16 (math_util.c:1010-1036), each mapped to its smaller member:
+    // 22026 is reset to 0 before the step (:1013-1015), so both output 0xe074;
+    // 0x54aa reaches temp2 == 43605, which collapses to 0 (:1025-1027), and 0x06fd outputs temp2 ^ 0x8180 = 0 (:1031-1032).
+    auto canon = [](uint16_t s) {
+        return s == kSeedAliasOfZero ? (uint16_t) 0 : s == kSeedAlias54aa ? kSeedAlias06fd : s;
+    };
     return canon(a) == canon(b);
+}
+
+bool oracle::ReplayIterationPastEnd(uint32_t iteration, size_t recordedPads, bool live) {
+    return live || (size_t) iteration >= recordedPads;
+}
+
+std::string oracle::SeedOverrideProblem(size_t setupRaceEvents, uint16_t headerSeed, int32_t seedOverride) {
+    if (seedOverride < 0) {
+        return "";
+    }
+    char buf[200];
+    if (setupRaceEvents == 0) {
+        std::snprintf(buf, sizeof buf,
+                      "--oracle-seed-override 0x%04x on a legacy recording (no SETUP_RACE event): nothing was written at "
+                      "record time, so the negative control would prove nothing",
+                      (unsigned) seedOverride);
+        return buf;
+    }
+    if (StreamEquivalent((uint16_t) seedOverride, headerSeed)) {
+        std::snprintf(buf, sizeof buf,
+                      "--oracle-seed-override 0x%04x is stream-equivalent to header seed 0x%04x: the negative control "
+                      "would prove nothing",
+                      (unsigned) seedOverride, (unsigned) headerSeed);
+        return buf;
+    }
+    return "";
 }
 
 // A fatal decision writes nothing: the wrapper aborts the run (exit 4) with `reason`.
@@ -66,14 +97,6 @@ oracle::SetupRaceDecision oracle::DecideSetupRace(const SetupRaceInput& in) {
     d.writeSeed = true;
     d.seed = in.seedOverride >= 0 ? (uint16_t) in.seedOverride : in.headerSeed;
     return d;
-}
-
-bool oracle::ReplayIterationPastEnd(uint32_t, size_t, bool live) { // RED stub (review round)
-    return live;
-}
-
-std::string oracle::SeedOverrideProblem(size_t, uint16_t, int32_t) { // RED stub (review round)
-    return "";
 }
 
 std::vector<uint32_t> oracle::SetupRaceIterations(const Recording& r) {

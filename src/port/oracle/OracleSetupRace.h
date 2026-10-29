@@ -13,6 +13,9 @@ namespace oracle {
 
 // random_u16 resets 22026 to 0 before stepping (src/racing/math_util.c:1013-1015), so seeds 0 and 22026 give one stream.
 constexpr uint16_t kSeedAliasOfZero = 22026;
+// …and 0x06fd and 0x54aa both output 0 (the second class, found by enumeration in the 1.7 review): one stream too.
+constexpr uint16_t kSeedAlias06fd = 0x06FD;
+constexpr uint16_t kSeedAlias54aa = 0x54AA;
 
 struct SetupRaceInput {
     OracleMode mode = OracleMode::Off;

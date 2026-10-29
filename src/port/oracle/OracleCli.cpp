@@ -170,7 +170,7 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
         return Usage("--oracle-seed-override is replay-only");
     }
     if (cfg.seedSetOnCli && cfg.mode != OracleMode::Record) {
-        return Usage("--oracle-seed is record-only; a replay writes the recording's header seed (the control is "
+        return Usage("--oracle-seed needs --oracle-record (a replay writes the recording's header seed; its control is "
                      "--oracle-seed-override)");
     }
     if (cfg.noSeedWrite && cfg.mode != OracleMode::Record) {

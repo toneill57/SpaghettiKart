@@ -208,6 +208,13 @@ void EnsureLoaded() {
     SPDLOG_WARN("oracle: replay {} — {} PADS, {} events, cleanEnd={}, hash log {}", cfg.replayPath, sRecording.pads.size(),
                 sRecording.events.size(), sRecording.cleanEnd, cfg.hashLogPath);
     sRecordedSetupIters = oracle::SetupRaceIterations(sRecording);
+    // A control that cannot contradict the recording is a usage error, refused now — not at a race the replay may never
+    // reach (a race-less replay would otherwise run it as a silent no-op and exit 0).
+    const std::string overrideProblem =
+        oracle::SeedOverrideProblem(sRecordedSetupIters.size(), sRecording.header.seed, cfg.seedOverride);
+    if (!overrideProblem.empty()) {
+        ReplayExit(2, overrideProblem);
+    }
     if (sRecordedSetupIters.empty()) {
         SPDLOG_WARN("oracle: replay seed write: LEGACY (no SETUP_RACE event): gRandomSeed16 is never written, as at record "
                     "time");
@@ -536,7 +543,8 @@ extern "C" void Oracle_OnSetupRace(void) {
     in.headerSeed = rec != nullptr ? rec->header.seed : 0;
     in.seedOverride = cfg.seedOverride;
     in.recordedIterations = &sRecordedSetupIters;
-    in.pastEndOfRecording = sLive;
+    // Not sLive alone: it is set inside the pads read of iteration N = pads.size(), which runs AFTER this hook.
+    in.pastEndOfRecording = rec != nullptr && oracle::ReplayIterationPastEnd(sIteration, rec->pads.size(), sLive);
     in.seedWriteOff = cfg.noSeedWrite;
     const oracle::SetupRaceDecision d = oracle::DecideSetupRace(in);
     if (d.fatal) {
