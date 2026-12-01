@@ -23,6 +23,10 @@ struct Compat {
 
 // Refuses on the simulation fields only (CONTEXTO "Build identity vs replay refusal"). The seed is NOT compared (1.7 writes
 // gRandomSeed16 = header.seed); magic / version / headerBytes were already checked by read().
+// acceptCompiler (FASE 1.6b L6, --oracle-accept-compiler; "" = no flag): when it equals the RECORDED compiler exactly
+// and the live compiler differs, `compiler` is not refused (compilerAccepted, accepted). Every other field is compared
+// as without it. When it is given and names any other text, acceptProblem says so and nothing is accepted: the caller
+// refuses the replay (exit 3 with the refusal, exit 2 on a recording that is otherwise compatible).
 Compat CheckCompatible(const Header& rec, const Header& live, const std::string& acceptCompiler = "");
 
 enum class Step { Feed, End, Misaligned };
