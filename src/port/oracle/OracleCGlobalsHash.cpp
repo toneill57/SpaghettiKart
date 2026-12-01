@@ -786,9 +786,6 @@ void HashCGlobals(Hasher& h) {
     ORACLE_CG(sIntroLogoTimer)
     ORACLE_CG(sIntroModelMotionSpeed)
     ORACLE_CG(sIntroModelSpeed)
-    ORACLE_CG(sMenuTextureEntries)
-    ORACLE_CG(sMenuTextureListIndex)
-    ORACLE_CG(sMenuTextureMap)
     PutPoolOwner(h, "sTKMK00_LowResBuffer", sTKMK00_LowResBuffer, 0x4B0, Live("sTKMK00_LowResBuffer") && TransitionGridWritten()); // the flag grid, :5603-5734
     // src/menus.c
     ORACLE_CG(gBattleResultCursorSelection)

@@ -151,21 +151,20 @@ ORACLE_STRUCT(OSContPad, ORACLE_OSCONTPAD_FIELDS)
 // src/menu_items.h. As 1.4b's Object (OracleStatePut.h): which static asset a pointer names is render state, so only
 // whether it is null is hashed. textureSequence is only ever a static MkAnimation table (menu_items.c:5979, 6056-6100,
 // 6190-6240, 9990, 10453-10540, 11702-11713, 12683-12693) and nothing writes through it; TextureMap::textureData holds
-// a texture NAME cast to u64* (load_texture, :3648-3657).
-#define ORACLE_D8018DEE0_FIELDS(F) F(sequenceIndex) F(frameCountDown) F(visible) F(menuTextureIndex) F(unk14)
+// a texture NAME cast to u64* (load_texture, :3648-3657). menuTextureIndex is left out (FASE 1.6 FINDING B): it is a copy
+// of sMenuTextureEntries, the render-only texture cache's count (:4108, :4143), read only by func_80099A94 (the
+// render-only queue D_8018E060, :4164-4167, 4243-4246) and the display list (:4816-4818).
+#define ORACLE_D8018DEE0_FIELDS(F) F(sequenceIndex) F(frameCountDown) F(visible) F(unk14)
 #define ORACLE_MENUITEM_FIELDS(F)                                                                                       \
     F(type) F(state) F(subState) F(column) F(row) F(priority) F(visible) F(unk16) F(D_8018DEE0_index) F(param1)        \
         F(param2) F(paramf)
 #define ORACLE_CG_T struct_8018DEE0_entry
-// padding 4: 28 bytes after the pointer, rounded up to the pointer's 8
-ORACLE_CG_LAYOUT(struct_8018DEE0_entry, ORACLE_D8018DEE0_FIELDS, sizeof(void*), 4);
+// padding 4: 28 bytes after the pointer, rounded up to the pointer's 8; left out: the pointer and menuTextureIndex
+ORACLE_CG_LAYOUT(struct_8018DEE0_entry, ORACLE_D8018DEE0_FIELDS,
+                 sizeof(void*) + sizeof(((struct_8018DEE0_entry*) nullptr)->menuTextureIndex), 4);
 #undef ORACLE_CG_T
 #define ORACLE_CG_T MenuItem
 ORACLE_CG_LAYOUT(MenuItem, ORACLE_MENUITEM_FIELDS, 0, 0);
-#undef ORACLE_CG_T
-#define ORACLE_TEXTUREMAP_FIELDS(F) F(offset)
-#define ORACLE_CG_T TextureMap
-ORACLE_CG_LAYOUT(TextureMap, ORACLE_TEXTUREMAP_FIELDS, sizeof(void*), 4); // padding 4: the s32 rounded up to the pointer's 8
 #undef ORACLE_CG_T
 inline void put(Hasher& h, const char* n, const struct_8018DEE0_entry& s) {
     Hasher::Scope sc(h, n);
@@ -173,11 +172,6 @@ inline void put(Hasher& h, const char* n, const struct_8018DEE0_entry& s) {
     ORACLE_D8018DEE0_FIELDS(ORACLE_F)
 }
 ORACLE_STRUCT(MenuItem, ORACLE_MENUITEM_FIELDS)
-inline void put(Hasher& h, const char* n, const TextureMap& s) {
-    Hasher::Scope sc(h, n);
-    put(h, "hasTextureData", s.textureData != nullptr);
-    put(h, "offset", s.offset);
-}
 
 // include/common_structs.h. pad_43 is data, not padding: the 0x100-byte controller-pak read fills it (save.c:927-928).
 #define ORACLE_D8018EE10_FIELDS(F)                                                                                      \

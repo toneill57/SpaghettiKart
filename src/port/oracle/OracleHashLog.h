@@ -4,6 +4,7 @@
 //   MK64HASH 1
 //   # build=… platform=… buildType=… compiler=… binaryHash=0x…
 //   # tickLogic=2 seed=0x… fpWord=0x… configHash=0x… modListHash=0x… gameArchiveHash=0x… portArchiveHash=0x…
+//   # writerBuild=… writerPlatform=… writerBuildType=… writerCompiler=… writerBinaryHash=0x…   (FASE 1.6: who wrote the log)
 //   # groups=rng,race,players,controllers,objects,actors,oobjects,cameras,racearrays,world,cglobals,all
 //                                                      (`world`: FASE 1.4b; `cglobals`: FASE 1.4c)
 //   <iter> rng=<16 hex> … cglobals=<16 hex> all=<16 hex>     (one line per PADS record, <iter> from 0, +1 per line)
@@ -31,9 +32,11 @@ inline std::string MetaValue(const char* field, size_t width) {
     return out;
 }
 
-// Lines 1-4. Metadata comes from the run's header — in replay the RECORDING's header (FASE 1.5), so the record and replay
-// logs of one recording are byte-identical (`cmp`).
-inline std::string FormatHashLogHeader(const Header& h) {
+// Lines 1-5. Lines 2-3 come from the run's header — in replay the RECORDING's header (FASE 1.5). Line 4 (FASE 1.6, S2) names
+// the binary that WROTE this log: the recorder itself, or the replayer. Same binary ⇒ the record and replay logs of one
+// recording stay byte-identical (`cmp`); another replayer shows up on line 4 (and as a META line in --oracle-verify). Still
+// MK64HASH 1: a v1 header holds any number of `# key=value` lines, and readers find `# groups=` by its prefix.
+inline std::string FormatHashLogHeader(const Header& h, const Header& writer) {
     using ull = unsigned long long;
     char line[512];
     std::string out = std::string(kHashLogMagic) + "\n";
@@ -48,6 +51,13 @@ inline std::string FormatHashLogHeader(const Header& h) {
                   (int) h.tickLogic, (unsigned) h.seed, (ull) h.fpWord, (ull) h.configHash, (ull) h.modListHash,
                   (ull) h.gameArchiveHash, (ull) h.portArchiveHash);
     out += line;
+    std::snprintf(line, sizeof line,
+                  "# writerBuild=%s writerPlatform=%s writerBuildType=%s writerCompiler=%s writerBinaryHash=0x%016llx\n",
+                  MetaValue(writer.buildVersion, sizeof writer.buildVersion).c_str(),
+                  MetaValue(writer.platform, sizeof writer.platform).c_str(),
+                  MetaValue(writer.buildType, sizeof writer.buildType).c_str(),
+                  MetaValue(writer.compiler, sizeof writer.compiler).c_str(), (ull) writer.binaryHash);
+    out += line;
     out += "# groups=";
     for (int i = 0; i < kGroupCount; i++) {
         out += kGroupNames[i];
@@ -55,6 +65,11 @@ inline std::string FormatHashLogHeader(const Header& h) {
     }
     out += "all\n";
     return out;
+}
+
+// A recording run: the writer is the recorder, whose identity is the header itself.
+inline std::string FormatHashLogHeader(const Header& h) {
+    return FormatHashLogHeader(h, h);
 }
 
 // One data line ending in '\n'. Returns its length, or -1 if `cap` is too small (callers pass 512; a line is < 340
@@ -90,6 +105,11 @@ class HashLogWriter {
     }
 
     bool open(const std::string& path, const Header& h) {
+        return open(path, h, h);
+    }
+
+    // `writer` = the binary writing this log (FASE 1.6 S2): in replay, the live identity, not the recording's.
+    bool open(const std::string& path, const Header& h, const Header& writer) {
         if (f_ != nullptr) {
             lastError = "hash log already open";
             return false;
@@ -100,7 +120,7 @@ class HashLogWriter {
             return false;
         }
         // The header goes to the OS immediately, like the recording's (OracleRecording.cpp).
-        const std::string head = FormatHashLogHeader(h);
+        const std::string head = FormatHashLogHeader(h, writer);
         if (std::fwrite(head.data(), 1, head.size(), f_) != head.size() || std::fflush(f_) != 0) {
             lastError = "header write failed: " + path + ": " + std::strerror(errno);
             std::fclose(f_);
@@ -120,9 +140,9 @@ class HashLogWriter {
                         " lines written";
             return false;
         }
-        char line[512];
-        const int n = FormatHashLine(line, sizeof line, iteration, g);
-        if (n < 0 || std::fwrite(line, 1, (size_t) n, f_) != (size_t) n) {
+        const int n = FormatHashLine(last_, sizeof last_, iteration, g);
+        if (n < 0 || std::fwrite(last_, 1, (size_t) n, f_) != (size_t) n) {
+            last_[0] = '\0';
             lastError = "hash log write failed at iteration " + std::to_string(iteration);
             return false;
         }
@@ -158,11 +178,17 @@ class HashLogWriter {
     uint32_t lines() const {
         return lines_;
     }
+    // The last data line written, '\n' included ("" before the first): FASE 1.6's dump copies it as `#hashline`, so a dump
+    // is tied to the exact bytes of its log.
+    const char* lastLine() const {
+        return last_;
+    }
     std::string lastError;
 
   private:
     std::FILE* f_ = nullptr;
     uint32_t lines_ = 0;
+    char last_[512] = "";
 };
 
 } // namespace oracle
