@@ -29,6 +29,7 @@
 #include "port/oracle/OracleVerify.h"
 #include "port/oracle/OracleDump.h"
 #include "port/oracle/OracleSetupRace.h"
+#include "port/oracle/OracleAudioOrder.h"
 
 #include <cstddef> // offsetof (--print-offsets)
 
@@ -84,6 +85,10 @@ static void test_cli_seed_flags();         // 1.7.3: --oracle-seed-override, --o
 static void test_seed_alias_classes();     // 1.7 review: every pair of seeds random_u16 maps to one stream (critic)
 static void test_replay_past_end();        // 1.7 review: "past the end" holds AT the hook of iteration N = pads.size()
 static void test_seed_override_problem();  // 1.7 review: a vacuous / legacy override is refused at load, raced or not
+static void test_audio_schedule();         // 1.6b.4: the default order is the fix; every plan runs exactly one audio frame
+static void test_cli_audio_schedule();     // 1.6b.4: --oracle-probe-audio-concurrent, the order before the fix (A/B control)
+static void test_audio_glue_critic();      // 1.6b.4: the glue checker on fixture text (its positive control)
+static void test_audio_glue();             // 1.6b.4: push_frame / thread5_iteration follow the plan, nothing else (critic)
 
 int main(int argc, char** argv) {
     // Packed offsets measured by the compiler that writes the files (FASE 1.5 Validation Commands): a byte patch of a
@@ -144,6 +149,10 @@ int main(int argc, char** argv) {
     test_seed_alias_classes();
     test_replay_past_end();
     test_seed_override_problem();
+    test_audio_schedule();
+    test_cli_audio_schedule();
+    test_audio_glue_critic();
+    test_audio_glue();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -4429,4 +4438,303 @@ static void test_seed_override_problem() {
     CHECK(Contains(SeedOverrideProblem(4, 0x1234, 0x1234), "stream-equivalent"));
     CHECK(Contains(SeedOverrideProblem(4, 0, 22026), "stream-equivalent"));
     CHECK(Contains(SeedOverrideProblem(1, 0x54AA, 0x06FD), "stream-equivalent"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// FASE 1.6b.4 — the order of the main thread's audio interface and the audio frame (FINDING 1.5-F1).
+
+static void test_audio_schedule() {
+    using oracle::AudioFramePlan;
+    using oracle::AudioSchedule;
+    using oracle::AudioScheduleFor;
+    using oracle::PlanAudioFrame;
+    // D1 "always": with no flag at all (every mode, the oracle off too) the order is the fix.
+    CHECK(AudioScheduleFor(false, false) == AudioSchedule::AfterInterface);
+    CHECK(AudioScheduleFor(true, false) == AudioSchedule::Serial);
+    CHECK(AudioScheduleFor(false, true) == AudioSchedule::Concurrent);
+    // The fix: nothing starts before the iteration, one whole frame runs right after the interface, nothing is left to
+    // wait for after the iteration.
+    const AudioFramePlan fix = PlanAudioFrame(AudioSchedule::AfterInterface);
+    CHECK(!fix.startBeforeIteration && !fix.endBeforeIteration && fix.wholeFrameAfterInterface && !fix.endAfterIteration);
+    const AudioFramePlan serial = PlanAudioFrame(AudioSchedule::Serial);
+    CHECK(serial.startBeforeIteration && serial.endBeforeIteration && !serial.wholeFrameAfterInterface &&
+          !serial.endAfterIteration);
+    const AudioFramePlan conc = PlanAudioFrame(AudioSchedule::Concurrent);
+    CHECK(conc.startBeforeIteration && !conc.endBeforeIteration && !conc.wholeFrameAfterInterface && conc.endAfterIteration);
+    // Every schedule starts exactly one frame and waits for it exactly once: a plan that starts two, or never waits, would
+    // change how many audio frames a game iteration produces.
+    for (const AudioSchedule s : { AudioSchedule::AfterInterface, AudioSchedule::Serial, AudioSchedule::Concurrent }) {
+        const AudioFramePlan p = PlanAudioFrame(s);
+        const int starts = (p.startBeforeIteration ? 1 : 0) + (p.wholeFrameAfterInterface ? 1 : 0);
+        const int waits =
+            (p.endBeforeIteration ? 1 : 0) + (p.wholeFrameAfterInterface ? 1 : 0) + (p.endAfterIteration ? 1 : 0);
+        CHECK(starts == 1);
+        CHECK(waits == 1);
+        CHECK(!(p.endBeforeIteration && !p.startBeforeIteration)); // never wait for a frame that was not started
+    }
+    // Only the control overlaps. The fix and the serial probe never run the audio thread next to the iteration.
+    CHECK(!oracle::AudioFrameOverlapsIteration(fix));
+    CHECK(!oracle::AudioFrameOverlapsIteration(serial));
+    CHECK(oracle::AudioFrameOverlapsIteration(conc));
+    // The names the log prints. "serial" and "concurrent" are the two words FASE 1.4.5's summary line already used.
+    CHECK(std::string(oracle::AudioScheduleName(AudioSchedule::AfterInterface)) == "after-interface");
+    CHECK(std::string(oracle::AudioScheduleName(AudioSchedule::Serial)) == "serial");
+    CHECK(std::string(oracle::AudioScheduleName(AudioSchedule::Concurrent)) == "concurrent");
+}
+
+static void test_cli_audio_schedule() {
+    OracleConfig cfg;
+    // No flag: the fix. The config carries no way to pick it, because it is not a choice.
+    CHECK(Parse({ "--oracle-record", "x" }, cfg) == -1 && !cfg.probeAudioSerial && !cfg.probeAudioConcurrent);
+    CHECK(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent) == oracle::AudioSchedule::AfterInterface);
+    CHECK(Parse({}, cfg) == -1 && cfg.mode == OracleMode::Off);
+    CHECK(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent) == oracle::AudioSchedule::AfterInterface);
+    // The control, in a recording and in a replay.
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-probe-audio-concurrent" }, cfg) == -1 && cfg.probeAudioConcurrent &&
+          !cfg.probeAudioSerial);
+    CHECK(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent) == oracle::AudioSchedule::Concurrent);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-probe-audio-concurrent", "--oracle-probe-straddle" }, cfg) == -1 &&
+          cfg.probeAudioConcurrent && cfg.probeStraddle);
+    // Two orders at once is a contradiction, in either order on the command line.
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-probe-audio-concurrent", "--oracle-probe-audio-serial" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-probe-audio-serial", "--oracle-probe-audio-concurrent" }, cfg) == 2);
+    // With the oracle off the old order is not reachable: a plain game always runs the fix.
+    CHECK(Parse({ "--oracle-probe-audio-concurrent" }, cfg) == 2);
+    // Next to a no-window mode it is refused like every probe.
+    const auto rec = TempPath("cli-audio-info.mk64rec");
+    CHECK(WriteSample(rec, 2, false, true));
+    CHECK(Parse({ "--oracle-info", rec.string() }, cfg) == 0); // control
+    CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-probe-audio-concurrent" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-verify", "a", "b", "--oracle-probe-audio-concurrent" }, cfg) == 2);
+    // It takes no value.
+    CHECK(Parse({ "--oracle-probe-audio-concurrent", "--oracle-record", "x" }, cfg) == -1 && cfg.probeAudioConcurrent &&
+          cfg.mode == OracleMode::Record);
+}
+
+namespace {
+
+// Source text with comments and all white space removed. Enough for the three functions below: none holds a string or a
+// character literal with a slash or a quote in it.
+std::string AudioGlueSqueeze(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        if (text.compare(i, 2, "//") == 0) {
+            while (i < text.size() && text[i] != '\n') {
+                i++;
+            }
+        } else if (text.compare(i, 2, "/*") == 0) {
+            const size_t e = text.find("*/", i + 2);
+            i = e == std::string::npos ? text.size() : e + 2;
+        } else {
+            if (!std::isspace((unsigned char) text[i])) {
+                out += text[i];
+            }
+            i++;
+        }
+    }
+    return out;
+}
+
+// The squeezed body of the function whose squeezed signature (up to and including its '{') is `sig`. "" when the
+// signature is absent or its braces do not balance.
+std::string AudioGlueBody(const std::string& squeezed, const std::string& sig) {
+    const size_t at = squeezed.find(sig);
+    if (at == std::string::npos) {
+        return "";
+    }
+    int depth = 1;
+    const size_t start = at + sig.size();
+    for (size_t i = start; i < squeezed.size(); i++) {
+        if (squeezed[i] == '{') {
+            depth++;
+        } else if (squeezed[i] == '}' && --depth == 0) {
+            return squeezed.substr(start, i - start);
+        }
+    }
+    return "";
+}
+
+size_t AudioGlueCount(const std::string& hay, const std::string& needle) {
+    size_t n = 0;
+    for (size_t at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + needle.size())) {
+        n++;
+    }
+    return n;
+}
+
+// What is wrong with the glue, given the text of src/main.c and src/port/Game.cpp. Empty = both functions follow the
+// plan of OracleAudioOrder.h and hold no audio-frame call of their own.
+std::vector<std::string> AudioGlueProblems(const std::string& mainC, const std::string& gameCpp) {
+    std::vector<std::string> bad;
+    const std::string m = AudioGlueSqueeze(mainC);
+    const std::string g = AudioGlueSqueeze(gameCpp);
+    // 1. thread5_iteration: the interface, then the hook, before anything else of the iteration.
+    const std::string it = AudioGlueBody(m, "voidthread5_iteration(void){");
+    if (it.empty()) {
+        bad.push_back("main.c: thread5_iteration not found");
+    } else if (it.rfind("func_800CB2C4();CM_AudioFrameAfterInterface();calculate_delta_time();", 0) != 0) {
+        bad.push_back("main.c: thread5_iteration does not start with func_800CB2C4(); CM_AudioFrameAfterInterface();");
+    }
+    if (AudioGlueCount(m, "CM_AudioFrameAfterInterface(") != 1) {
+        bad.push_back("main.c: CM_AudioFrameAfterInterface is not called exactly once");
+    }
+    // 2. The plan in force comes from the two probe flags and from nothing else.
+    const std::string now = AudioGlueBody(g, "staticoracle::AudioFramePlanAudioPlanNow(){");
+    if (now != "constOracleConfig&cfg=Oracle_Config();returnoracle::PlanAudioFrame(oracle::AudioScheduleFor("
+               "cfg.probeAudioSerial,cfg.probeAudioConcurrent));") {
+        bad.push_back("Game.cpp: AudioPlanNow is not PlanAudioFrame(AudioScheduleFor(serial, concurrent))");
+    }
+    // 3. The hook: one whole frame, only if the plan says so.
+    const std::string hook = AudioGlueBody(g, "voidCM_AudioFrameAfterInterface(void){");
+    if (hook != "if(AudioPlanNow().wholeFrameAfterInterface){GameEngine::StartAudioFrame();GameEngine::EndAudioFrame();}") {
+        bad.push_back("Game.cpp: CM_AudioFrameAfterInterface is not `if (plan.wholeFrameAfterInterface) { start; end; }`");
+    }
+    // 4. push_frame: each of its three audio calls sits behind its own plan member, around thread5_iteration().
+    const std::string pf = AudioGlueBody(g, "voidpush_frame(){");
+    const std::string before = "constoracle::AudioFramePlanplan=AudioPlanNow();"
+                               "if(plan.startBeforeIteration){GameEngine::StartAudioFrame();}"
+                               "if(plan.endBeforeIteration){GameEngine::EndAudioFrame();}"
+                               "GameEngine::Instance->StartFrame();thread5_iteration();"
+                               "if(plan.endAfterIteration){GameEngine::EndAudioFrame();}";
+    if (pf.empty()) {
+        bad.push_back("Game.cpp: push_frame not found");
+    } else if (pf.find(before) == std::string::npos) {
+        bad.push_back("Game.cpp: push_frame does not follow the plan around thread5_iteration()");
+    }
+    if (AudioGlueCount(pf, "StartAudioFrame(") != 1 || AudioGlueCount(pf, "EndAudioFrame(") != 2) {
+        bad.push_back("Game.cpp: push_frame holds an audio-frame call outside the plan");
+    }
+    // 5. No other audio-frame call in the file: 2 starts (push_frame, the hook), 3 waits.
+    if (AudioGlueCount(g, "StartAudioFrame(") != 2 || AudioGlueCount(g, "EndAudioFrame(") != 3) {
+        bad.push_back("Game.cpp: an audio-frame call outside push_frame and the hook");
+    }
+    return bad;
+}
+
+const char* const kAudioGlueMainC = R"(void other(void) { func_800CB2C4(); }
+void thread5_iteration(void) {
+    func_800CB2C4();
+    CM_AudioFrameAfterInterface(); // the audio frame of this iteration
+    calculate_delta_time();
+    if (x) { return; }
+}
+)";
+
+const char* const kAudioGlueGameCpp = R"(static oracle::AudioFramePlan AudioPlanNow() {
+    const OracleConfig& cfg = Oracle_Config();
+    return oracle::PlanAudioFrame(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent));
+}
+void CM_AudioFrameAfterInterface(void) {
+    if (AudioPlanNow().wholeFrameAfterInterface) {
+        GameEngine::StartAudioFrame();
+        GameEngine::EndAudioFrame();
+    }
+}
+void push_frame() {
+    ApplyPendingReset();
+    const oracle::AudioFramePlan plan = AudioPlanNow();
+    if (plan.startBeforeIteration) {
+        GameEngine::StartAudioFrame();
+    }
+    if (plan.endBeforeIteration) {
+        GameEngine::EndAudioFrame();
+    }
+    GameEngine::Instance->StartFrame();
+    thread5_iteration();
+    if (plan.endAfterIteration) {
+        GameEngine::EndAudioFrame(); /* the control only */
+    }
+    Oracle_ProbeAfterAudio();
+}
+)";
+
+std::string AudioGlueReplace(std::string text, const std::string& from, const std::string& to) {
+    const size_t at = text.find(from);
+    if (at != std::string::npos) {
+        text.replace(at, from.size(), to);
+    }
+    return text;
+}
+
+} // namespace
+
+// The checker on fixture text: it accepts the intended glue and names each way of leaving it. Without this, an empty
+// problem list from the real files would prove nothing.
+static void test_audio_glue_critic() {
+    const std::string mc = kAudioGlueMainC;
+    const std::string gc = kAudioGlueGameCpp;
+    CHECK(AudioGlueProblems(mc, gc).empty());
+    CHECK(AudioGlueSqueeze("a /* b */ c // d\n e") == "ace");
+    CHECK(AudioGlueBody("voidf(){a{b}c}voidg(){d}", "voidg(){") == "d");
+    CHECK(AudioGlueBody("voidf(){a{b}c}", "voidf(){") == "a{b}c");
+    CHECK(AudioGlueBody("voidf(){a{b", "voidf(){").empty());
+    // The fix undone at the glue: the hook call is gone.
+    CHECK(!AudioGlueProblems(AudioGlueReplace(mc, "    CM_AudioFrameAfterInterface(); // the audio frame of this iteration\n", ""), gc)
+               .empty());
+    // The hook in the wrong place: after the first statement that follows the interface.
+    CHECK(!AudioGlueProblems(AudioGlueReplace(AudioGlueReplace(mc, "    CM_AudioFrameAfterInterface(); // the audio frame of this iteration\n", ""),
+                                              "calculate_delta_time();", "calculate_delta_time(); CM_AudioFrameAfterInterface();"),
+                             gc)
+               .empty());
+    // The hook before the interface: the commands of iteration K would run one frame late.
+    CHECK(!AudioGlueProblems(AudioGlueReplace(AudioGlueReplace(mc, "    CM_AudioFrameAfterInterface(); // the audio frame of this iteration\n", ""),
+                                              "void thread5_iteration(void) {", "void thread5_iteration(void) { CM_AudioFrameAfterInterface();"),
+                             gc)
+               .empty());
+    // A second hook call elsewhere in main.c: two audio frames in one iteration.
+    CHECK(!AudioGlueProblems(AudioGlueReplace(mc, "void other(void) {", "void other(void) { CM_AudioFrameAfterInterface();"), gc)
+               .empty());
+    // push_frame starts the frame whatever the plan says: the overlap is back.
+    CHECK(!AudioGlueProblems(mc, AudioGlueReplace(gc, "    if (plan.startBeforeIteration) {\n        GameEngine::StartAudioFrame();\n    }\n",
+                                                  "    GameEngine::StartAudioFrame();\n"))
+               .empty());
+    // The hook runs its frame whatever the plan says: two frames under the two probes.
+    CHECK(!AudioGlueProblems(mc, AudioGlueReplace(gc, "if (AudioPlanNow().wholeFrameAfterInterface) {", "if (true) {")).empty());
+    // The plan no longer comes from the flags.
+    CHECK(!AudioGlueProblems(mc, AudioGlueReplace(gc, "oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent)",
+                                                  "oracle::AudioSchedule::Concurrent"))
+               .empty());
+    // One more audio-frame call somewhere else in Game.cpp.
+    CHECK(!AudioGlueProblems(mc, gc + "void later() { GameEngine::StartAudioFrame(); }\n").empty());
+    CHECK(!AudioGlueProblems(mc, gc + "void later() { GameEngine::EndAudioFrame(); }\n").empty());
+    // The wait after the iteration made unconditional: the fix would wait for a frame that is not running (harmless), but
+    // push_frame would no longer be the plan.
+    CHECK(!AudioGlueProblems(mc, AudioGlueReplace(gc, "if (plan.endAfterIteration) {", "if (true) {")).empty());
+}
+
+// The real files. The sweep is the outside check: no file of src/ but Game.cpp (and the engine that defines them) starts
+// or waits for an audio frame, so nothing can bring the overlap back from another place.
+static void test_audio_glue() {
+    namespace fs = std::filesystem;
+    const fs::path src(ORACLE_SOURCE_DIR);
+    const std::string mainC = ReadFile(src / "main.c");
+    const std::string gameCpp = ReadFile(src / "port" / "Game.cpp");
+    CHECK(!mainC.empty() && !gameCpp.empty());
+    const std::vector<std::string> bad = AudioGlueProblems(mainC, gameCpp);
+    for (const std::string& b : bad) {
+        std::fprintf(stderr, "  audio glue: %s\n", b.c_str());
+    }
+    CHECK(bad.empty());
+    std::set<std::string> callers;
+    size_t scanned = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string ext = it->path().extension().string();
+        if (!it->is_regular_file() || (ext != ".c" && ext != ".cpp" && ext != ".h" && ext != ".hpp" && ext != ".mm")) {
+            continue;
+        }
+        scanned++;
+        const std::string text = AudioGlueSqueeze(ReadFile(it->path()));
+        if (text.find("StartAudioFrame(") != std::string::npos || text.find("EndAudioFrame(") != std::string::npos) {
+            callers.insert(fs::relative(it->path(), src).generic_string());
+        }
+    }
+    CHECK(!ec);
+    CHECK(scanned > 500); // the sweep saw the tree
+    for (const std::string& c : callers) {
+        if (c != "port/Game.cpp" && c != "port/Engine.cpp" && c != "port/Engine.h") {
+            std::fprintf(stderr, "  audio glue: %s starts or waits for an audio frame\n", c.c_str());
+        }
+    }
+    CHECK(callers == (std::set<std::string>{ "port/Engine.cpp", "port/Engine.h", "port/Game.cpp" }));
 }
