@@ -15,11 +15,15 @@ struct Compat {
     bool archivesUnchecked = false; // both archive hashes 0 in recording and live: equal zeros prove nothing
     std::string field, recorded, live; // the first refused field, in the user-visible order
     std::vector<std::string> notes;    // informational differences (buildVersion, binaryHash), never refused
+    // FASE 1.6b L6 (--oracle-accept-compiler):
+    bool compilerAccepted = false; // the compilers differ and the flag names the recorded one exactly: not refused
+    std::string accepted;          // then: "compiler recorded=… live=… accepted-by-flag" (the log line), else ""
+    std::string acceptProblem;     // the flag was given and does not name the recorded compiler ("" otherwise)
 };
 
 // Refuses on the simulation fields only (CONTEXTO "Build identity vs replay refusal"). The seed is NOT compared (1.7 writes
 // gRandomSeed16 = header.seed); magic / version / headerBytes were already checked by read().
-Compat CheckCompatible(const Header& rec, const Header& live);
+Compat CheckCompatible(const Header& rec, const Header& live, const std::string& acceptCompiler = "");
 
 enum class Step { Feed, End, Misaligned };
 

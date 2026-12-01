@@ -18,6 +18,9 @@ struct OracleConfig {
     int32_t seedOverride = -1;  // --oracle-seed-override N (replay only; FASE 1.7 negative control), -1 = none
     bool noSeedWrite = false;   // --oracle-no-seed-write (record only): no write, no SETUP_RACE event ⇒ replays as legacy
     bool exitAtEnd = false;
+    // FASE 1.6b L6: --oracle-accept-compiler "<recorded compiler>" (replay only). "" = no flag: the refusal on `compiler`
+    // stands. With it, a recording whose compiler is exactly this text replays on another compiler (OracleReplay.h).
+    std::string acceptCompiler;
     int32_t dumpAtIteration = -1; // --oracle-dump-at N (FASE 1.6)
     int32_t probeTickAt = -1;     // --oracle-probe-tick-at N: inject gTickLogic = 3 at iteration N (replay only)
     // FASE 1.4.5 probe 1 (audio thread vs. simulation state, T3 P9/N9):

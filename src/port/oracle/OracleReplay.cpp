@@ -21,7 +21,8 @@ std::string Hex(uint64_t v) {
 
 } // namespace
 
-oracle::Compat oracle::CheckCompatible(const Header& rec, const Header& live) {
+oracle::Compat oracle::CheckCompatible(const Header& rec, const Header& live, const std::string& acceptCompiler) {
+    (void) acceptCompiler; // FASE 1.6b L6 RED stub: the flag is not read yet
     Compat c;
     auto refuse = [&](const char* name, std::string a, std::string b) {
         c.ok = false;
