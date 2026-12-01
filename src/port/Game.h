@@ -231,6 +231,8 @@ void* GetCup();
 
 void CM_RunGarbageCollector(void);
 void CM_ResetAudio(void);
+// MK64 Online FASE 1.6b: thread5_iteration calls it right after func_800CB2C4(). It runs the iteration's audio frame.
+void CM_AudioFrameAfterInterface(void);
 
 NORETURN void CM_ThrowRuntimeError(const char* fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)

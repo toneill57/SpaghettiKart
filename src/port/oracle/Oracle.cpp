@@ -11,6 +11,7 @@
 #include "OracleStateHash.h"
 #include "OracleDump.h"
 #include "OracleSetupRace.h"
+#include "OracleAudioOrder.h"
 
 #include <chrono>
 #include <cstdio>
@@ -42,6 +43,13 @@ static_assert(DEBUG_MENU_SELECTED == DEBUG_MENU_OPTION_SELECTED, "OracleGuards.h
 static_assert(sizeof(OSContPad::button) == sizeof(oracle::Pad::button), "OSContPad::button width != .mk64rec Pad::button");
 
 namespace {
+
+// FASE 1.6b: the order of the audio frame in force, by name (OracleAudioOrder.h). Logged when a recording or a replay
+// opens, so a run's log says which order it ran under: "after-interface" unless a probe flag picked another.
+const char* AudioScheduleNow() {
+    const OracleConfig& cfg = Oracle_Config();
+    return oracle::AudioScheduleName(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent));
+}
 
 oracle::Writer sWriter;
 uint32_t sIteration = 0;  // read_controllers() calls since launch while the oracle is active (0 = the startup read, main.c:1154)
@@ -135,6 +143,7 @@ void EnsureOpened() {
     }
     SPDLOG_WARN("oracle: record {} binaryHash=0x{:016x} gameArchiveHash=0x{:016x}", cfg.recordPath, sHeader.binaryHash,
                 sHeader.gameArchiveHash);
+    SPDLOG_WARN("oracle: audio schedule={}", AudioScheduleNow()); // FASE 1.6b
     if (cfg.noSeedWrite) {
         SPDLOG_WARN("oracle: seed write OFF (--oracle-no-seed-write): no SETUP_RACE event, the recording replays as legacy");
     } else {
@@ -207,6 +216,7 @@ void EnsureLoaded() {
     }
     SPDLOG_WARN("oracle: replay {} — {} PADS, {} events, cleanEnd={}, hash log {}", cfg.replayPath, sRecording.pads.size(),
                 sRecording.events.size(), sRecording.cleanEnd, cfg.hashLogPath);
+    SPDLOG_WARN("oracle: audio schedule={}", AudioScheduleNow()); // FASE 1.6b
     sRecordedSetupIters = oracle::SetupRaceIterations(sRecording);
     // A control that cannot contradict the recording is a usage error, refused now — not at a race the replay may never
     // reach (a race-less replay would otherwise run it as a silent no-op and exit 0).
@@ -288,7 +298,7 @@ void LogShutdownSummaries() {
         const StraddleStats& s = sStraddle;
         SPDLOG_WARN("oracle: STRADDLE summary mode={} selftest={} probed={} differing={} rng={} race={} players={} "
                     "controllers={} objects={} actors={} oobjects={} cameras={} racearrays={}",
-                    cfg.probeAudioSerial ? "serial" : "concurrent", cfg.probeSelftest ? 1 : 0, s.probed, s.differing,
+                    AudioScheduleNow(), cfg.probeSelftest ? 1 : 0, s.probed, s.differing,
                     s.byGroup[oracle::kRng], s.byGroup[oracle::kRace], s.byGroup[oracle::kPlayers],
                     s.byGroup[oracle::kControllers], s.byGroup[oracle::kObjects], s.byGroup[oracle::kActors],
                     s.byGroup[oracle::kOObjects], s.byGroup[oracle::kCameras], s.byGroup[oracle::kRaceArrays]);
@@ -485,10 +495,11 @@ void Oracle_ProbeAtIterationEnd(uint32_t iteration, const oracle::GroupHashes& g
     sStraddle.atEnd = g;
 }
 
-// push_frame, right after GameEngine::EndAudioFrame(): the audio thread is idle again (waiting on its condition variable),
-// and end_master_display_list() + display_and_vsync() have run. A group that differs from the iteration-end hash was
-// written in between: by the audio thread (concurrent mode) or by the main thread's render path (--oracle-probe-audio-serial
-// runs the audio frame before the iteration, so only the render path is left in the window). Never takes audio.mutex.
+// The last call of push_frame: the audio thread is idle (waiting on its condition variable), and
+// end_master_display_list() + display_and_vsync() have run. A group that differs from the iteration-end hash was written
+// in between: by the audio thread (--oracle-probe-audio-concurrent, the order before FASE 1.6b, where the frame overlaps
+// the iteration) or by the main thread's render path (the default order and --oracle-probe-audio-serial: the audio frame
+// has ended before the iteration-end hash, so only the render path is left in the window). Never takes audio.mutex.
 void Oracle_ProbeAfterAudio() {
     const OracleConfig& cfg = Oracle_Config();
     if (!cfg.probeStraddle || !sStraddle.pending) {

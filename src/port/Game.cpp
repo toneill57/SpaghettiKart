@@ -5,6 +5,8 @@
 #include "port/Engine.h"
 #include "port/oracle/OracleFpEnv.h"
 #include "port/oracle/OracleCli.h"
+#include "port/oracle/OracleAudioOrder.h"
+#include "port/oracle/OracleState.h"
 
 #include <fast/Fast3dWindow.h>
 #include <memory>
@@ -985,18 +987,41 @@ static void ApplyPendingReset() {
     gFadeModeSelection = FADE_MODE_LOGO;
 }
 
+// MK64 Online FASE 1.6b (FINDING 1.5-F1). The audio frame used to start here, before the iteration, and the main thread's
+// audio interface (func_800CB2C4: the poll of the music script's ports, the post of the command message) then ran next to
+// the audio thread with no fixed order. Which side won decided on which iteration the game saw a music cue, so two runs
+// with the same inputs could differ (the attract demo forked at iteration 1058).
+// Now, in every mode: the interface, then one whole audio frame, then the rest of the iteration. The audio thread is idle
+// while the game runs, and the commands of an iteration run in that iteration's audio frame, as they mostly did before.
+// Cost: the main thread waits for the audio thread's wake-up once per iteration (measured on the trace build: 8 us at the
+// median, over 1 ms in 0.78 % of 13,798 frames, 24 ms once).
+// The order is data: oracle::PlanAudioFrame (OracleAudioOrder.h). The two probe flags pick the two other orders;
+// tests/oracle checks the plan and the text of push_frame, of the hook and of thread5_iteration.
+static oracle::AudioFramePlan AudioPlanNow() {
+    const OracleConfig& cfg = Oracle_Config();
+    return oracle::PlanAudioFrame(oracle::AudioScheduleFor(cfg.probeAudioSerial, cfg.probeAudioConcurrent));
+}
+
+// thread5_iteration (src/main.c), right after func_800CB2C4().
+void CM_AudioFrameAfterInterface(void) {
+    if (AudioPlanNow().wholeFrameAfterInterface) {
+        GameEngine::StartAudioFrame();
+        GameEngine::EndAudioFrame();
+    }
+}
+
 void push_frame() {
     ApplyPendingReset();
-    // MK64 Online FASE 1.4.5 probe 1: --oracle-probe-audio-serial runs the audio frame to completion BEFORE the iteration,
-    // so the audio thread never overlaps it (the straddle window then holds only the main thread's render path).
-    const bool serialAudio = Oracle_Config().probeAudioSerial;
-    GameEngine::StartAudioFrame();
-    if (serialAudio) {
+    const oracle::AudioFramePlan plan = AudioPlanNow();
+    if (plan.startBeforeIteration) { // the two probes only
+        GameEngine::StartAudioFrame();
+    }
+    if (plan.endBeforeIteration) { // --oracle-probe-audio-serial
         GameEngine::EndAudioFrame();
     }
     GameEngine::Instance->StartFrame();
-    thread5_iteration();
-    if (!serialAudio) {
+    thread5_iteration(); // runs the audio frame itself, through CM_AudioFrameAfterInterface()
+    if (plan.endAfterIteration) { // --oracle-probe-audio-concurrent: the frame overlapped the iteration
         GameEngine::EndAudioFrame();
     }
     Oracle_ProbeAfterAudio(); // no-op unless --oracle-probe-straddle

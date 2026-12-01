@@ -31,10 +31,11 @@ struct AudioFramePlan {
     bool endAfterIteration;        // push_frame, after thread5_iteration()
 };
 
-// STUB (the RED commit): the order in force today, before the fix. With no flag the frame overlaps the iteration.
+// With no probe flag the schedule is the fix: it is not a choice. The command line refuses both flags together
+// (OracleCli.cpp); if both ever reached here, the order that does not overlap wins.
 constexpr AudioSchedule AudioScheduleFor(bool probeSerial, bool probeConcurrent) {
-    (void) probeConcurrent;
-    return probeSerial ? AudioSchedule::Serial : AudioSchedule::Concurrent;
+    return probeSerial ? AudioSchedule::Serial
+                       : probeConcurrent ? AudioSchedule::Concurrent : AudioSchedule::AfterInterface;
 }
 
 constexpr AudioFramePlan PlanAudioFrame(AudioSchedule s) {
@@ -42,10 +43,11 @@ constexpr AudioFramePlan PlanAudioFrame(AudioSchedule s) {
         case AudioSchedule::Serial:
             return { true, true, false, false };
         case AudioSchedule::Concurrent:
-        case AudioSchedule::AfterInterface: // STUB: no plan of its own yet
+            return { true, false, false, true };
+        case AudioSchedule::AfterInterface:
             break;
     }
-    return { true, false, false, true };
+    return { false, false, true, false };
 }
 
 // True if the audio thread runs its frame while the main thread runs the iteration.

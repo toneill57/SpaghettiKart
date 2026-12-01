@@ -1161,6 +1161,9 @@ void thread5_game_loop(void) {
 
 void thread5_iteration(void) {
     func_800CB2C4();
+    // MK64 Online FASE 1.6b (FINDING 1.5-F1): the audio frame of this iteration runs here, whole, after the interface has
+    // polled the script ports and posted its commands, and before anything else. See push_frame (src/port/Game.cpp).
+    CM_AudioFrameAfterInterface();
     calculate_delta_time();
 #ifdef TARGET_N64
     while (true) {

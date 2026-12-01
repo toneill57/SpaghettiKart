@@ -114,6 +114,8 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
             cfg.probeStraddle = true;
         } else if (a == "--oracle-probe-audio-serial") {
             cfg.probeAudioSerial = true;
+        } else if (a == "--oracle-probe-audio-concurrent") { // FASE 1.6b: the order before the fix (A/B control)
+            cfg.probeAudioConcurrent = true;
         } else if (a == "--oracle-probe-selftest") {
             cfg.probeSelftest = true;
         } else if (a == "--oracle-info") { // no window
@@ -137,7 +139,8 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
         }
     }
     const int noWindowModes = (infoPath != nullptr ? 1 : 0) + (verifyA != nullptr ? 1 : 0);
-    const bool anyProbe = cfg.probeTickAt >= 0 || cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeSelftest;
+    const bool anyProbe = cfg.probeTickAt >= 0 || cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeAudioConcurrent ||
+                          cfg.probeSelftest;
     const bool dumpAt = cfg.dumpAtIteration >= 0;
     const bool seedFlags = cfg.seedSetOnCli || cfg.seedOverride >= 0 || cfg.noSeedWrite;
     if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt || seedFlags))) {
@@ -156,8 +159,13 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
     if (cfg.probeTickAt >= 0 && cfg.mode != OracleMode::Replay) {
         return Usage("--oracle-probe-tick-at is refused unless --oracle-replay (never in a recording)");
     }
-    if ((cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeSelftest) && cfg.mode == OracleMode::Off) {
-        return Usage("--oracle-probe-straddle / -audio-serial / -selftest need --oracle-record or --oracle-replay");
+    if ((cfg.probeStraddle || cfg.probeAudioSerial || cfg.probeAudioConcurrent || cfg.probeSelftest) &&
+        cfg.mode == OracleMode::Off) {
+        return Usage("--oracle-probe-straddle / -audio-serial / -audio-concurrent / -selftest need --oracle-record or "
+                     "--oracle-replay");
+    }
+    if (cfg.probeAudioSerial && cfg.probeAudioConcurrent) { // FASE 1.6b: two orders of the audio frame at once
+        return Usage("--oracle-probe-audio-serial and --oracle-probe-audio-concurrent contradict each other");
     }
     if (cfg.probeSelftest && cfg.mode == OracleMode::Record) {
         return Usage("--oracle-probe-selftest is refused in a recording (it writes gRandomSeed16, even if it restores it)");
