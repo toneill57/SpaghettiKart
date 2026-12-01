@@ -21,8 +21,10 @@ struct OracleConfig {
     int32_t dumpAtIteration = -1; // --oracle-dump-at N (FASE 1.6)
     int32_t probeTickAt = -1;     // --oracle-probe-tick-at N: inject gTickLogic = 3 at iteration N (replay only)
     // FASE 1.4.5 probe 1 (audio thread vs. simulation state, T3 P9/N9):
-    bool probeStraddle = false;    // --oracle-probe-straddle: re-hash after EndAudioFrame(), log each group that changed
+    bool probeStraddle = false;    // --oracle-probe-straddle: re-hash at the end of push_frame, log each group that changed
     bool probeAudioSerial = false; // --oracle-probe-audio-serial: run the audio frame BEFORE the iteration (no overlap)
+    // FASE 1.6b: the order before the fix of FINDING 1.5-F1 (the frame overlaps the iteration). The A/B control only.
+    bool probeAudioConcurrent = false; // --oracle-probe-audio-concurrent (OracleAudioOrder.h; refused with -audio-serial)
     bool probeSelftest = false;    // --oracle-probe-selftest: flip gRandomSeed16 for the re-hash (control; never recording)
 };
 
@@ -38,9 +40,10 @@ OracleConfig& Oracle_Config();
 // Destroy(), so the user's config is still saved).
 bool Oracle_Shutdown();
 
-// FASE 1.4.5 probe 1 (Oracle.cpp). AtIterationEnd keeps the iteration's hashes; AfterAudio (push_frame, right after
-// GameEngine::EndAudioFrame()) re-hashes and logs `oracle: STRADDLE iter=N group=G` for every group that changed. No-ops
-// unless --oracle-probe-straddle.
+// FASE 1.4.5 probe 1 (Oracle.cpp). AtIterationEnd keeps the iteration's hashes; AfterAudio (the last call of push_frame,
+// after the wait for the audio frame where the schedule has one there) re-hashes and logs `oracle: STRADDLE iter=N group=G`
+// for every group that changed. No-ops unless --oracle-probe-straddle. Since FASE 1.6b the audio thread is idle in that
+// window unless --oracle-probe-audio-concurrent (OracleAudioOrder.h).
 void Oracle_ProbeAtIterationEnd(uint32_t iteration, const oracle::GroupHashes& g);
 void Oracle_ProbeAfterAudio();
 
