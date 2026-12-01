@@ -88,6 +88,10 @@ static void test_seed_override_problem();  // 1.7 review: a vacuous / legacy ove
 static void test_audio_schedule();         // 1.6b.4: the default order is the fix; every plan runs exactly one audio frame
 static void test_cli_audio_schedule();     // 1.6b.4: --oracle-probe-audio-concurrent, the order before the fix (A/B control)
 static void test_audio_glue_critic();      // 1.6b.4: the glue checker on fixture text (its positive control)
+static void test_accept_compiler();        // 1.6b L6: --oracle-accept-compiler accepts the recorded compiler, exactly, and nothing else
+static void test_cli_accept_compiler();    // 1.6b L6: the flag on the command line (replay only, a value, never beside a no-window mode)
+static void test_accept_glue_critic();     // 1.6b L6: the load-path checker on fixture text (its positive control)
+static void test_accept_glue();            // 1.6b L6: EnsureLoaded passes the flag, refuses a wrong one, logs the acceptance (critic)
 static void test_audio_glue();             // 1.6b.4: push_frame / thread5_iteration follow the plan, nothing else (critic)
 
 int main(int argc, char** argv) {
@@ -153,6 +157,10 @@ int main(int argc, char** argv) {
     test_cli_audio_schedule();
     test_audio_glue_critic();
     test_audio_glue();
+    test_accept_compiler();
+    test_cli_accept_compiler();
+    test_accept_glue_critic();
+    test_accept_glue();
     std::printf("oracle_tests: %d failure(s)\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }
@@ -4737,4 +4745,284 @@ static void test_audio_glue() {
         }
     }
     CHECK(callers == (std::set<std::string>{ "port/Engine.cpp", "port/Engine.h", "port/Game.cpp" }));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// FASE 1.6b L6 — --oracle-accept-compiler "<recorded compiler>": the one refusal field a replay can be told to accept, and
+// only for the value the flag names (FINDING L6: a clang 21 binary refuses every recording a clang 17 binary made).
+
+namespace {
+
+const char* const kL6Recorded = "clang 17.0.0 (clang-1700.6.4.2)";
+const char* const kL6Live = "clang 21.0.0 (clang-2100.4.1.1)";
+
+oracle::Header L6Header(const char* compiler) {
+    oracle::Header h = BaseHeader();
+    std::snprintf(h.compiler, sizeof h.compiler, "%s", compiler);
+    return h;
+}
+
+} // namespace
+
+static void test_accept_compiler() {
+    const oracle::Header rec = L6Header(kL6Recorded), live = L6Header(kL6Live);
+    // No flag: the refusal of FASE 1.5 stands. The two-argument call is the no-flag call.
+    {
+        const oracle::Compat c = oracle::CheckCompatible(rec, live);
+        CHECK(!c.ok && c.field == "compiler" && c.recorded == kL6Recorded && c.live == kL6Live);
+        CHECK(!c.compilerAccepted && c.accepted.empty() && c.acceptProblem.empty());
+        const oracle::Compat e = oracle::CheckCompatible(rec, live, "");
+        CHECK(!e.ok && e.field == "compiler" && !e.compilerAccepted && e.accepted.empty() && e.acceptProblem.empty());
+    }
+    // The flag names the RECORDED compiler exactly: the replay continues, and the acceptance is stated in full.
+    {
+        const oracle::Compat c = oracle::CheckCompatible(rec, live, kL6Recorded);
+        CHECK(c.ok && c.field.empty() && c.compilerAccepted && c.acceptProblem.empty());
+        CHECK(c.accepted == std::string("compiler recorded=") + kL6Recorded + " live=" + kL6Live + " accepted-by-flag");
+        CHECK(c.notes.empty()); // not an informational field: it never joins buildVersion / binaryHash
+    }
+    // Any other value is refused as if the flag were absent, and the result says the flag is wrong about the recording.
+    for (const char* wrong : { kL6Live,                            // the tempting mistake: the live compiler
+                               "clang 17.0.0",                     // a prefix of the recorded value
+                               "clang 17.0.0 (clang-1700.6.4.2) ", // a trailing space
+                               " clang 17.0.0 (clang-1700.6.4.2)", // a leading space
+                               "Clang 17.0.0 (clang-1700.6.4.2)",  // another case
+                               "clang 17.0.0 (clang-1700.6.4.2)x", // the recorded value as a prefix
+                               "clang 18.0.0 (clang-1800.0.0.0)",  // another compiler
+                               "*" }) {
+        const oracle::Compat c = oracle::CheckCompatible(rec, live, wrong);
+        if (c.ok || c.field != "compiler" || c.compilerAccepted || c.acceptProblem.empty()) {
+            std::fprintf(stderr, "  accept-compiler \"%s\": ok=%d field=%s accepted=%d problem=\"%s\"\n", wrong, c.ok ? 1 : 0,
+                         c.field.c_str(), c.compilerAccepted ? 1 : 0, c.acceptProblem.c_str());
+        }
+        CHECK(!c.ok && c.field == "compiler" && !c.compilerAccepted && c.accepted.empty());
+        CHECK(Contains(c.acceptProblem, "--oracle-accept-compiler") && Contains(c.acceptProblem, kL6Recorded));
+    }
+    // The flag accepts the compiler and NOTHING else: every other refusal field still refuses, by name, in the same order.
+    for (size_t k = 1; k < std::size(kRefusalCases); k++) { // row 0 is the compiler itself
+        oracle::Header one = L6Header(kL6Recorded);
+        kRefusalCases[k].mutate(one);
+        const oracle::Compat c = oracle::CheckCompatible(one, live, kL6Recorded);
+        if (c.ok || c.field != kRefusalCases[k].field) {
+            std::fprintf(stderr, "  accept-compiler + %s: ok=%d field=%s\n", kRefusalCases[k].field, c.ok ? 1 : 0, c.field.c_str());
+        }
+        CHECK(!c.ok && c.field == kRefusalCases[k].field);
+        CHECK(c.compilerAccepted && c.acceptProblem.empty()); // the compiler was accepted; the refusal is the other field's
+        CHECK(oracle::CheckCompatible(one, live).field == "compiler"); // control: without the flag the compiler is named first
+        oracle::Header rest = L6Header(kL6Recorded);
+        for (size_t j = k; j < std::size(kRefusalCases); j++) {
+            kRefusalCases[j].mutate(rest);
+        }
+        CHECK(oracle::CheckCompatible(rest, live, kL6Recorded).field == kRefusalCases[k].field);
+    }
+    // The informational notes and the unchecked-archive flag are what they were.
+    {
+        oracle::Header r = L6Header(kL6Recorded);
+        r.binaryHash = 0x99;
+        const oracle::Compat c = oracle::CheckCompatible(r, live, kL6Recorded);
+        CHECK(c.ok && c.compilerAccepted && c.notes.size() == 1 && Contains(c.notes[0], "binaryHash"));
+        oracle::Header r0 = L6Header(kL6Recorded), l0 = L6Header(kL6Live);
+        r0.gameArchiveHash = l0.gameArchiveHash = 0;
+        const oracle::Compat z = oracle::CheckCompatible(r0, l0, kL6Recorded);
+        CHECK(z.ok && z.compilerAccepted && z.archivesUnchecked);
+    }
+    // The recording's compiler IS the live compiler: nothing to accept. A flag that names it is true and changes nothing.
+    // A flag that names another compiler is wrong about the recording: reported, so the caller refuses it (exit 2).
+    {
+        const oracle::Compat same = oracle::CheckCompatible(live, live, kL6Live);
+        CHECK(same.ok && !same.compilerAccepted && same.accepted.empty() && same.acceptProblem.empty());
+        const oracle::Compat wrong = oracle::CheckCompatible(live, live, kL6Recorded);
+        CHECK(wrong.ok && !wrong.compilerAccepted && wrong.accepted.empty());
+        CHECK(Contains(wrong.acceptProblem, "--oracle-accept-compiler") && Contains(wrong.acceptProblem, kL6Live));
+    }
+    // A field filled to its full 48 bytes has no NUL: the flag is compared with all 48 characters, no more and no fewer.
+    {
+        oracle::Header r = L6Header(kL6Recorded);
+        std::memset(r.compiler, 'x', sizeof r.compiler);
+        const std::string full(sizeof r.compiler, 'x');
+        const oracle::Compat c = oracle::CheckCompatible(r, live, full);
+        CHECK(c.ok && c.compilerAccepted);
+        CHECK(!oracle::CheckCompatible(r, live, full.substr(1)).ok);
+        CHECK(!oracle::CheckCompatible(r, live, full + "x").ok);
+    }
+}
+
+static void test_cli_accept_compiler() {
+    OracleConfig cfg;
+    CHECK(Parse({ "--oracle-replay", "r" }, cfg) == -1 && cfg.acceptCompiler.empty()); // default: no flag
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler", kL6Recorded }, cfg) == -1 &&
+          cfg.acceptCompiler == kL6Recorded);
+    CHECK(Parse({ "--oracle-accept-compiler", kL6Recorded, "--oracle-replay", "r", "--oracle-exit-at-end" }, cfg) == -1 &&
+          cfg.acceptCompiler == kL6Recorded && cfg.mode == OracleMode::Replay && cfg.exitAtEnd);
+    // The value is taken as it is: no trimming, no case folding (the comparison with the header is exact).
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler", " X " }, cfg) == -1 && cfg.acceptCompiler == " X ");
+    // It needs a value; the value is never empty, never another flag, never longer than the header field (48 bytes).
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler", "" }, cfg) == 2);
+    CHECK(Parse({ "--oracle-accept-compiler", "--oracle-replay", "r" }, cfg) == 2);
+    const size_t fieldBytes = sizeof(oracle::Header::compiler);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler", std::string(fieldBytes, 'x') }, cfg) == -1 &&
+          cfg.acceptCompiler.size() == fieldBytes);
+    CHECK(Parse({ "--oracle-replay", "r", "--oracle-accept-compiler", std::string(fieldBytes + 1, 'x') }, cfg) == 2);
+    // Replay only: in a recording, or with the oracle off, it would silently do nothing.
+    CHECK(Parse({ "--oracle-record", "x" }, cfg) == -1); // control
+    CHECK(Parse({ "--oracle-record", "x", "--oracle-accept-compiler", kL6Recorded }, cfg) == 2);
+    CHECK(Parse({}, cfg) == -1); // control
+    CHECK(Parse({ "--oracle-accept-compiler", kL6Recorded }, cfg) == 2);
+    // Never beside a no-window mode: refused, not silently ignored.
+    const auto rec = TempPath("cli-accept-info.mk64rec");
+    CHECK(WriteSample(rec, 2, false, true));
+    CHECK(Parse({ "--oracle-info", rec.string() }, cfg) == 0); // control: the info itself is fine
+    CHECK(Parse({ "--oracle-info", rec.string(), "--oracle-accept-compiler", kL6Recorded }, cfg) == 2);
+    const std::string fx = ORACLE_FIXTURES_DIR;
+    const std::string a = fx + "/verify-identical-a.mk64hash";
+    const std::string b = fx + "/verify-identical-b.mk64hash";
+    CHECK(Parse({ "--oracle-verify", a, b }, cfg) == 0); // control: the pair alone verifies
+    CHECK(Parse({ "--oracle-verify", a, b, "--oracle-accept-compiler", kL6Recorded }, cfg) == 2);
+}
+
+namespace {
+
+// What the load path (Oracle.cpp EnsureLoaded) must say, read as text: the parsed flag reaches CheckCompatible; a refusal
+// comes first (exit 3) and carries the flag's problem; a flag that is wrong about a compatible recording is refused
+// (exit 2); the acceptance is logged; all of it before the recording's header is used. One message per broken rule.
+std::vector<std::string> AcceptGlueProblems(const std::string& oracleCpp) {
+    std::vector<std::string> bad;
+    const std::string body = AudioGlueBody(AudioGlueSqueeze(oracleCpp), "voidEnsureLoaded(){");
+    if (body.empty()) {
+        bad.push_back("EnsureLoaded() not found");
+        return bad;
+    }
+    const std::string call = "constoracle::Compatc=oracle::CheckCompatible(sRecording.header,live,cfg.acceptCompiler);";
+    const std::string wrongFlag = "if(!c.acceptProblem.empty()){ReplayExit(2,c.acceptProblem);}";
+    const std::string said = "if(c.compilerAccepted){SPDLOG_WARN(\"oracle:META{}\",c.accepted);}";
+    const std::string used = "sHeader=sRecording.header;";
+    if (AudioGlueCount(body, "CheckCompatible(") != 1 || AudioGlueCount(body, call) != 1) {
+        bad.push_back("EnsureLoaded must call CheckCompatible once, with cfg.acceptCompiler");
+    }
+    const std::string refusal = AudioGlueBody(body, "if(!c.ok){");
+    if (refusal.empty() || AudioGlueCount(refusal, "ReplayExit(3,") != 1 || AudioGlueCount(refusal, "c.acceptProblem") == 0) {
+        bad.push_back("the refusal (exit 3) must carry the flag's problem");
+    }
+    if (AudioGlueCount(body, wrongFlag) != 1) {
+        bad.push_back("a flag that does not name the recording's compiler must be refused (exit 2)");
+    }
+    if (AudioGlueCount(body, said) != 1) {
+        bad.push_back("the acceptance must be logged as META");
+    }
+    if (AudioGlueCount(body, used) != 1) {
+        bad.push_back("EnsureLoaded must take the recording's header once");
+    }
+    const size_t pCall = body.find(call), pRefuse = body.find("if(!c.ok){"), pWrong = body.find(wrongFlag), pSaid = body.find(said),
+                 pUsed = body.find(used);
+    if (bad.empty() && !(pCall < pRefuse && pRefuse < pWrong && pWrong < pSaid && pSaid < pUsed)) {
+        bad.push_back("order: check, refusal, wrong flag, acceptance line, then the header is used");
+    }
+    return bad;
+}
+
+// One replacement that must apply exactly once. When it does not, the text comes back unchanged: the critic then finds no
+// problem and the negative case that used it FAILS, so an edit that missed never passes for the wrong reason.
+std::string L6Replace(std::string text, const std::string& from, const std::string& to) {
+    const size_t at = text.find(from);
+    if (at == std::string::npos || text.find(from, at + from.size()) != std::string::npos) {
+        std::fprintf(stderr, "  L6Replace: not there exactly once: %s\n", from.c_str());
+        return text;
+    }
+    return text.replace(at, from.size(), to);
+}
+
+// The load path as it must read (a fixture: the critic's positive control and the base of its negative cases).
+const char* const kAcceptGlueFixture = R"L6(
+void EnsureLoaded() {
+    const OracleConfig& cfg = Oracle_Config();
+    const oracle::Header live = oracle::MakeHeader(ORACLE_TICK_LOGIC, cfg.seed, &probe);
+    const oracle::Compat c = oracle::CheckCompatible(sRecording.header, live, cfg.acceptCompiler);
+    if (!c.ok) {
+        std::string hint = c.field == "portArchiveHash" ? " (re-record it)" : "";
+        if (!c.acceptProblem.empty()) {
+            hint += " (" + c.acceptProblem + ")";
+        }
+        ReplayExit(3, "recording incompatible: field " + c.field + hint);
+    }
+    if (!c.acceptProblem.empty()) {
+        ReplayExit(2, c.acceptProblem);
+    }
+    if (c.compilerAccepted) {
+        SPDLOG_WARN("oracle: META {}", c.accepted);
+    }
+    sHeader = sRecording.header; // the hash log's metadata
+    sReplayLoaded = true;
+}
+)L6";
+
+} // namespace
+
+static void test_accept_glue_critic() {
+    const std::string ok = kAcceptGlueFixture;
+    CHECK(AcceptGlueProblems(ok).empty());
+    CHECK(!AcceptGlueProblems("void Other() {}").empty());
+    // The flag is parsed and never reaches the check: every old recording stays refused, and the flag reads as broken.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "CheckCompatible(sRecording.header, live, cfg.acceptCompiler)",
+                                        "CheckCompatible(sRecording.header, live)"))
+               .empty());
+    // The check gets a constant instead of the flag.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "live, cfg.acceptCompiler)", "live, \"\")")).empty());
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "live, cfg.acceptCompiler)", "live, sRecording.header.compiler)")).empty());
+    // A wrong flag on a compatible recording passes in silence.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "    if (!c.acceptProblem.empty()) {\n        ReplayExit(2, c.acceptProblem);\n    }\n", ""))
+               .empty());
+    // ...or it is only logged.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "        ReplayExit(2, c.acceptProblem);\n", "        SPDLOG_WARN(c.acceptProblem);\n"))
+               .empty());
+    // The acceptance leaves no line in the log.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "    if (c.compilerAccepted) {\n        SPDLOG_WARN(\"oracle: META {}\", c.accepted);\n    }\n", ""))
+               .empty());
+    // The refusal no longer says that the flag was wrong.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "        if (!c.acceptProblem.empty()) {\n            hint += \" (\" + c.acceptProblem + \")\";\n        }\n", ""))
+               .empty());
+    // The refusal no longer exits.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "        ReplayExit(3, \"recording incompatible: field \" + c.field + hint);\n", "")).empty());
+    // The recording's header is taken before the check.
+    CHECK(!AcceptGlueProblems(L6Replace(L6Replace(ok, "    sHeader = sRecording.header; // the hash log's metadata\n", ""),
+                                        "    const oracle::Compat c =", "    sHeader = sRecording.header;\n    const oracle::Compat c ="))
+               .empty());
+    // A second check without the flag.
+    CHECK(!AcceptGlueProblems(L6Replace(ok, "    sReplayLoaded = true;\n",
+                                        "    (void) oracle::CheckCompatible(sRecording.header, live);\n    sReplayLoaded = true;\n"))
+               .empty());
+}
+
+// The real file, and the outside check: no other file of src/ decides whether a recording is compatible.
+static void test_accept_glue() {
+    namespace fs = std::filesystem;
+    const fs::path src(ORACLE_SOURCE_DIR);
+    const std::string oracleCpp = ReadFile(src / "port" / "oracle" / "Oracle.cpp");
+    CHECK(!oracleCpp.empty());
+    const std::vector<std::string> bad = AcceptGlueProblems(oracleCpp);
+    for (const std::string& b : bad) {
+        std::fprintf(stderr, "  accept-compiler glue: %s\n", b.c_str());
+    }
+    CHECK(bad.empty());
+    std::set<std::string> callers;
+    size_t scanned = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string ext = it->path().extension().string();
+        if (!it->is_regular_file() || (ext != ".c" && ext != ".cpp" && ext != ".h" && ext != ".hpp" && ext != ".mm")) {
+            continue;
+        }
+        scanned++;
+        if (AudioGlueSqueeze(ReadFile(it->path())).find("CheckCompatible(") != std::string::npos) {
+            callers.insert(fs::relative(it->path(), src).generic_string());
+        }
+    }
+    CHECK(!ec);
+    CHECK(scanned > 500); // the sweep saw the tree
+    if (callers.size() != 3) {
+        for (const std::string& c : callers) {
+            std::fprintf(stderr, "  accept-compiler glue: CheckCompatible( in %s\n", c.c_str());
+        }
+    }
+    CHECK(callers == (std::set<std::string>{ "port/oracle/Oracle.cpp", "port/oracle/OracleReplay.cpp", "port/oracle/OracleReplay.h" }));
 }

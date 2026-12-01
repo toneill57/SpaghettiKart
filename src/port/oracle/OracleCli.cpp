@@ -99,6 +99,15 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
             cfg.noSeedWrite = true;
         } else if (a == "--oracle-exit-at-end") {
             cfg.exitAtEnd = true;
+        } else if (a == "--oracle-accept-compiler") { // FASE 1.6b L6 (replay only, checked below)
+            // The value is the recorded compiler text, taken as it is. Longer than the header field, it can equal no
+            // recording's value.
+            const size_t fieldBytes = sizeof(oracle::Header::compiler);
+            if (!need() || *value == '\0' || std::string(value).size() > fieldBytes) {
+                return Usage(a + " needs the recording's compiler text (1.." + std::to_string(fieldBytes) +
+                             " bytes; --oracle-info prints it)");
+            }
+            cfg.acceptCompiler = value;
         } else if (a == "--oracle-dump-at") {
             if (!need() || !ParseDecimal(value, 0x7FFFFFFF, n)) {
                 return Usage(a + " needs a decimal iteration in 0..2147483647");
@@ -143,9 +152,11 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
                           cfg.probeSelftest;
     const bool dumpAt = cfg.dumpAtIteration >= 0;
     const bool seedFlags = cfg.seedSetOnCli || cfg.seedOverride >= 0 || cfg.noSeedWrite;
-    if (noWindowModes > 1 || (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt || seedFlags))) {
+    const bool acceptFlag = !cfg.acceptCompiler.empty();
+    if (noWindowModes > 1 ||
+        (noWindowModes == 1 && (cfg.mode != OracleMode::Off || anyProbe || dumpAt || seedFlags || acceptFlag))) {
         return Usage("--oracle-info / --oracle-verify run alone (no window, no --oracle-record / --oracle-replay, no probe, "
-                     "no --oracle-dump-at, no seed flag)");
+                     "no --oracle-dump-at, no seed flag, no --oracle-accept-compiler)");
     }
     if (infoPath != nullptr) {
         return Oracle_PrintInfo(infoPath);
@@ -187,6 +198,10 @@ int Oracle_ParseArgsInto(int argc, char** argv, OracleConfig& cfg) {
     }
     if (cfg.noSeedWrite && cfg.seedSetOnCli) {
         return Usage("--oracle-no-seed-write and --oracle-seed contradict each other");
+    }
+    // FASE 1.6b L6: in a recording, or with the oracle off, the flag would silently do nothing.
+    if (acceptFlag && cfg.mode != OracleMode::Replay) {
+        return Usage("--oracle-accept-compiler is replay-only (it names the compiler of the recording being replayed)");
     }
     if (cfg.mode != OracleMode::Off && cfg.hashLogPath.empty()) {
         cfg.hashLogPath = (cfg.mode == OracleMode::Record ? cfg.recordPath : cfg.replayPath) + ".mk64hash";

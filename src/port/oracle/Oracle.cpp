@@ -190,14 +190,29 @@ void EnsureLoaded() {
     oracle::IdentityProbe probe;
     const oracle::Header live = oracle::MakeHeader(ORACLE_TICK_LOGIC, cfg.seed, &probe);
     LogIdentity(live, probe);
-    const oracle::Compat c = oracle::CheckCompatible(sRecording.header, live);
+    const oracle::Compat c = oracle::CheckCompatible(sRecording.header, live, cfg.acceptCompiler);
     if (!c.ok) {
         // The header layout did not change in 1.5, the meaning of this field did: say so, or the refusal reads as an asset
         // change.
-        const char* hint = c.field == "portArchiveHash"
+        std::string hint = c.field == "portArchiveHash"
                                ? " (a content hash since FASE 1.5: a recording made before 1.5 holds the raw-file hash — re-record it)"
                                : "";
+        if (!c.acceptProblem.empty()) { // FASE 1.6b L6: the flag names another compiler than the recording's
+            hint += " (" + c.acceptProblem + ")";
+        }
         ReplayExit(3, "recording incompatible: field " + c.field + " recorded=" + c.recorded + " live=" + c.live + hint);
+    }
+    // FASE 1.6b L6. A flag that is wrong about the recording is refused even when nothing had to be accepted (the
+    // recording's compiler is the live one): a stale value in a script must not pass in silence.
+    if (!c.acceptProblem.empty()) {
+        ReplayExit(2, c.acceptProblem);
+    }
+    if (c.compilerAccepted) {
+        SPDLOG_WARN("oracle: META {}", c.accepted);
+    }
+    if (!cfg.acceptCompiler.empty() && !c.compilerAccepted) { // true and idle: say so, a flag never acts in silence
+        SPDLOG_WARN("oracle: --oracle-accept-compiler names the recording's compiler, which is the live compiler: "
+                    "nothing was accepted");
     }
     for (const std::string& n : c.notes) {
         SPDLOG_WARN("oracle: META {} (informational, not refused)", n);

@@ -21,7 +21,7 @@ std::string Hex(uint64_t v) {
 
 } // namespace
 
-oracle::Compat oracle::CheckCompatible(const Header& rec, const Header& live) {
+oracle::Compat oracle::CheckCompatible(const Header& rec, const Header& live, const std::string& acceptCompiler) {
     Compat c;
     auto refuse = [&](const char* name, std::string a, std::string b) {
         c.ok = false;
@@ -48,7 +48,22 @@ oracle::Compat oracle::CheckCompatible(const Header& rec, const Header& live) {
     note("buildVersion", Str(rec.buildVersion, sizeof rec.buildVersion), Str(live.buildVersion, sizeof live.buildVersion));
     note("binaryHash", Hex(rec.binaryHash), Hex(live.binaryHash));
     // REFUSAL fields — "same simulation". The order is the order the user sees: toolchain identity first.
-    text("compiler", rec.compiler, live.compiler, sizeof rec.compiler);
+    // FASE 1.6b L6: --oracle-accept-compiler names the RECORDED compiler, exactly (no trimming, no prefix, no case
+    // folding). It is the one refusal a flag can lift, and only for the value it names; every field below is compared
+    // as before. A flag that names any other text is wrong about the recording: reported, never obeyed.
+    const std::string recCompiler = Str(rec.compiler, sizeof rec.compiler);
+    const std::string liveCompiler = Str(live.compiler, sizeof live.compiler);
+    if (!acceptCompiler.empty() && acceptCompiler != recCompiler) {
+        c.acceptProblem = "--oracle-accept-compiler \"" + acceptCompiler +
+                          "\" does not name the recording's compiler \"" + recCompiler +
+                          "\" (the value must be the recorded text, exactly: --oracle-info prints it)";
+    }
+    if (acceptCompiler == recCompiler && recCompiler != liveCompiler && !acceptCompiler.empty()) {
+        c.compilerAccepted = true;
+        c.accepted = "compiler recorded=" + recCompiler + " live=" + liveCompiler + " accepted-by-flag";
+    } else {
+        text("compiler", rec.compiler, live.compiler, sizeof rec.compiler);
+    }
     text("buildType", rec.buildType, live.buildType, sizeof rec.buildType);
     text("platform", rec.platform, live.platform, sizeof rec.platform);
     number("gameArchiveHash", rec.gameArchiveHash, live.gameArchiveHash);
